@@ -1320,9 +1320,13 @@ function wordDictionaryEncode(input, searchLimit) {
   return Buffer.concat([...header, data]);
 }
 
+function chooseTextDictionary(input) {
+  return wordDictionary(input);
+}
+
 function textTokenEncode(input, blockSize = 128 * 1024) {
-  const dictionary = wordDictionary(input);
-  if (!dictionary.length) return null;
+  const dictionary = chooseTextDictionary(input);
+  if (!dictionary?.length) return null;
   const indexes = new Map(dictionary.map((word, index) => [word.toString('base64'), index]));
   const tokens = [];
   let literalStart = 0;
