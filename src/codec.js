@@ -6,6 +6,7 @@ const VERSION = 4;
 const V3_VERSION = 3;
 const V2_VERSION = 2;
 const LEGACY_VERSION = 1;
+const EXTENDED_METHOD_MARKER = 0xef;
 const HEADER_SIZE = 28;
 const STORE_HEADER_SIZE = 18;
 const V3_HEADER_SIZE = 14;
@@ -70,6 +71,7 @@ function lzssEncode(input, searchLimit = 48, windowSize = WINDOW_SIZE) {
     previous[slot] = head[h];
     head[h] = at;
   };
+
 
   while (position < n) {
     const flagPosition = resultLength++;
@@ -369,6 +371,12 @@ function createArchive(method, original, params, payload, checksum) {
   // payload length is implicit; compressed methods carry an original-size
   // varint and a four-byte SHA-256 check before method parameters.
   if (method === 0) return Buffer.concat([Buffer.from([0xf0]), checksum.subarray(0, 4), payload]);
+  if (method >= 16) {
+    return Buffer.concat([
+      Buffer.from([EXTENDED_METHOD_MARKER, ...writeVarUint(method), ...writeVarUint(original.length)]),
+      checksum.subarray(0, 4), Buffer.from(writeVarUint(params.length)), params, payload
+    ]);
+  }
   const prefix = Buffer.from([0xf0 + method, ...writeVarUint(original.length)]);
   return Buffer.concat([prefix, checksum.subarray(0, 4), params, payload]);
 }
@@ -1002,30 +1010,51 @@ function smallLzDecode(payload, outputSize) {
   return output;
 }
 
-function isAsciiLetter(byte) {
-  return (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122);
+function textWordMatches(input) {
+  const text = input.toString('utf8');
+  if (text.includes('\ufffd')) return [];
+  const offsets = new Uint32Array(text.length + 1);
+  let bytePosition = 0;
+  for (let index = 0; index < text.length; index++) {
+    offsets[index] = bytePosition;
+    const code = text.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff && index + 1 < text.length) {
+      offsets[index + 1] = bytePosition;
+      bytePosition += 4;
+      index++;
+    } else if (code <= 0x7f) {
+      bytePosition++;
+    } else if (code <= 0x7ff) {
+      bytePosition += 2;
+    } else {
+      bytePosition += 3;
+    }
+  }
+  offsets[text.length] = bytePosition;
+  const matches = [];
+  const pattern = /[\p{L}][\p{L}\p{N}_-]*/gu;
+  for (const match of text.matchAll(pattern)) {
+    if (match[0].length < 3) continue;
+    const start = match.index;
+    const end = start + match[0].length;
+    matches.push({ start: offsets[start], end: offsets[end], word: input.subarray(offsets[start], offsets[end]) });
+  }
+  return matches;
 }
 
 function wordDictionary(input) {
   const counts = new Map();
-  let position = 0;
-  while (position < input.length) {
-    if (!isAsciiLetter(input[position])) {
-      position++;
-      continue;
-    }
-    const start = position++;
-    while (position < input.length && isAsciiLetter(input[position])) position++;
-    const length = position - start;
-    if (length < 3) continue;
-    const word = input.subarray(start, position).toString('ascii');
-    counts.set(word, (counts.get(word) || 0) + 1);
+  for (const match of textWordMatches(input)) {
+    const key = match.word.toString('base64');
+    const entry = counts.get(key);
+    if (entry) entry.count++;
+    else counts.set(key, { word: match.word, count: 1 });
   }
 
-  return [...counts.entries()]
-    .filter(([word, count]) => count >= 2)
-    .map(([word, count]) => ({
-      word: Buffer.from(word, 'ascii'),
+  return [...counts.values()]
+    .filter(({ count }) => count >= 2)
+    .map(({ word, count }) => ({
+      word,
       count,
       gain: (word.length - 2) * count - word.length - writeVarUint(word.length).length
     }))
@@ -1038,21 +1067,14 @@ function wordDictionary(input) {
 function wordDictionaryEncode(input, searchLimit) {
   const dictionary = wordDictionary(input);
   if (!dictionary.length) return null;
-  const indexes = new Map(dictionary.map((word, index) => [word.toString('ascii'), index]));
+  const indexes = new Map(dictionary.map((word, index) => [word.toString('base64'), index]));
   const tokens = [];
   let literalStart = 0;
-  let position = 0;
-  while (position < input.length) {
-    if (!isAsciiLetter(input[position])) {
-      position++;
-      continue;
-    }
-    const start = position++;
-    while (position < input.length && isAsciiLetter(input[position])) position++;
-    const index = indexes.get(input.subarray(start, position).toString('ascii'));
+  for (const match of textWordMatches(input)) {
+    const index = indexes.get(match.word.toString('base64'));
     if (index === undefined) continue;
-    tokens.push(Buffer.from([0]), Buffer.from(writeVarUint(start - literalStart)), input.subarray(literalStart, start), Buffer.from([1]), Buffer.from(writeVarUint(index)));
-    literalStart = position;
+    tokens.push(Buffer.from([0]), Buffer.from(writeVarUint(match.start - literalStart)), input.subarray(literalStart, match.start), Buffer.from([1]), Buffer.from(writeVarUint(index)));
+    literalStart = match.end;
   }
   tokens.push(Buffer.from([0]), Buffer.from(writeVarUint(input.length - literalStart)), input.subarray(literalStart));
   const tokenStream = Buffer.concat(tokens);
@@ -1681,6 +1703,22 @@ function looksLikeAsciiText(input) {
   return printable / sample.length >= 0.96 && letters / sample.length >= 0.12;
 }
 
+function looksLikeText(input) {
+  const sample = input.subarray(0, Math.min(input.length, 32 * 1024));
+  if (sample.length < 128) return false;
+  const text = sample.toString('utf8');
+  // A sample can end halfway through a UTF-8 sequence. Ignore only that
+  // trailing replacement; replacements in the middle indicate binary data.
+  if (text.includes('\ufffd') && !text.endsWith('\ufffd')) return false;
+  let printable = 0;
+  let letters = 0;
+  for (const character of text) {
+    if (character === '\n' || character === '\r' || character === '\t' || !(/[\u0000-\u001f\u007f-\u009f]/u.test(character))) printable++;
+    if (/\p{L}/u.test(character)) letters++;
+  }
+  return printable / text.length >= 0.96 && letters / text.length >= 0.12;
+}
+
 function looksIncompressible(input) {
   if (input.length < 8192) return false;
   // Sample several regions: multimedia containers often start with a simple
@@ -1765,6 +1803,30 @@ function undeltaPCM16(input) {
   return output;
 }
 
+function predictPCM16(input, order, inverse = false) {
+  const output = Buffer.allocUnsafe(input.length);
+  let p1 = 0, p2 = 0, p3 = 0;
+  for (let i = 0; i < input.length; i += 2) {
+    if (inverse) {
+      const residual = input.readUInt16LE(i);
+      const prediction = order === 2 ? 2 * p1 - p2 : 3 * p1 - 3 * p2 + p3;
+      const value = ((prediction + residual) & 0xffff) << 16 >> 16;
+      output.writeInt16LE(value, i);
+      p3 = p2;
+      p2 = p1;
+      p1 = value;
+    } else {
+      const value = input.readInt16LE(i);
+      const prediction = order === 2 ? 2 * p1 - p2 : 3 * p1 - 3 * p2 + p3;
+      output.writeUInt16LE((value - prediction) & 0xffff, i);
+      p3 = p2;
+      p2 = p1;
+      p1 = value;
+    }
+  }
+  return output;
+}
+
 export function compress(inputData) {
   const input = Buffer.isBuffer(inputData) ? inputData : Buffer.from(inputData);
   if (input.length > MAX_ORIGINAL_SIZE) fail('input_too_large', 'Файл превышает допустимый размер', 413);
@@ -1784,6 +1846,10 @@ export function compress(inputData) {
 
   const encodedSize = (method, params, payload) => {
     if (method === 0) return 5 + payload.length;
+    if (method >= 16) {
+      return 1 + writeVarUint(method).length + writeVarUint(input.length).length + 4 +
+        writeVarUint(params.length).length + params.length + payload.length;
+    }
     return 1 + writeVarUint(input.length).length + 4 + params.length + payload.length;
   };
   const considerHuffman = (method, params, payload) => {
@@ -1846,6 +1912,7 @@ export function compress(inputData) {
   // useful for small text; on multi-megabyte files it disproportionately costs
   // CPU while bringing only marginal compression gains.
   const textLike = looksLikeAsciiText(input);
+  const naturalText = textLike || looksLikeText(input);
   const searchLimit = input.length < 16 * 1024 ? 24 : input.length < 128 * 1024 ? 12 : input.length < 1024 * 1024 ? 6 : 3;
 
   // Try 16-bit PCM delta for audio files
@@ -1856,6 +1923,18 @@ export function compress(inputData) {
     if (huffman) {
       const params = huffmanParams(huffman);
       considerHuffman(16, params, huffman.data);
+    }
+    // Smooth PCM signals benefit from a second- or third-order predictor.
+    // Store the predictor order in the extended method header and let the
+    // regular BWT machinery compete against the first-order candidate.
+    if (input.length >= 256 * 1024) {
+      for (const order of [2, 3]) {
+        const predicted = predictPCM16(input, order);
+        const payload = contextBlocksEncode(predicted, 512 * 1024, true);
+        const params = Buffer.from([order]);
+        const total = encodedSize(18, params, payload);
+        if (total < best.total) best = { method: 18, params, payload, total };
+      }
     }
   }
 
@@ -1942,7 +2021,7 @@ export function compress(inputData) {
             Buffer.from(writeVarUint(RECORD_TRANSPOSE_MARKER)),
             Buffer.from(writeVarUint(transposeStride)),
             Buffer.from(writeVarUint(phase)),
-            contextBlocksEncode(transposed, blockSize * 1024)
+            contextBlocksEncode(transposed, blockSize * 1024, true)
           ]);
           const total = encodedSize(7, Buffer.alloc(0), payload);
           transposeCandidates.push({ method: 7, params: Buffer.alloc(0), payload, total });
@@ -1967,15 +2046,17 @@ export function compress(inputData) {
   // A separate context-sorting candidate helps diverse prose and structured
   // binary that don't have long exact LZ matches. Keep all previous winners.
   if (input.length >= 64 && input.length <= 2 * 1024 * 1024) {
-    // Try only 128 KiB for speed
-    const contextPayload = contextBlocksEncode(input, 128 * 1024, true);
+    // Larger blocks retain more long-range context in prose and structured
+    // text. Binary data keeps the smaller block size for local adaptation.
+    const contextBlockSize = naturalText ? 512 * 1024 : 128 * 1024;
+    const contextPayload = contextBlocksEncode(input, contextBlockSize, true);
     const total = encodedSize(13, Buffer.alloc(0), contextPayload);
     if (total < best.total) best = { method: 13, params: Buffer.alloc(0), payload: contextPayload, total };
   }
   if (wordTransformId) {
     const transformed = numericTransform(input, wordTransformId);
     // Try only 128 KiB for speed
-    const payload = Buffer.concat([Buffer.from([wordTransformId]), contextBlocksEncode(transformed, 128 * 1024)]);
+    const payload = Buffer.concat([Buffer.from([wordTransformId]), contextBlocksEncode(transformed, naturalText ? 512 * 1024 : 128 * 1024)]);
     const total = encodedSize(15, Buffer.alloc(0), payload);
     if (total < best.total) best = { method: 15, params: Buffer.alloc(0), payload, total };
   }
@@ -2009,6 +2090,9 @@ function readLegacyHeader(archive) {
 }
 
 function readHeader(archive) {
+  if (archive.length >= 1 && archive[0] === EXTENDED_METHOD_MARKER) {
+    return readExtendedHeader(archive);
+  }
   if (archive.length >= 1 && archive[0] >= 0xf0) {
     return readV3Header(archive);
   }
@@ -2043,6 +2127,21 @@ function readHeader(archive) {
     payload,
     checksum: archive.subarray(10, 14)
   };
+}
+
+function readExtendedHeader(archive) {
+  const state = { position: 1 };
+  const method = readVarUint(archive, state);
+  if (method < 16 || method > 255) fail('unsupported_method', `Неподдерживаемый метод: ${method}`);
+  const originalSize = readVarUint(archive, state);
+  if (originalSize > MAX_ORIGINAL_SIZE || state.position + 4 > archive.length) fail('invalid_archive', 'Некорректный расширенный заголовок');
+  const checksum = archive.subarray(state.position, state.position + 4);
+  state.position += 4;
+  const paramsSize = readVarUint(archive, state);
+  if (paramsSize > archive.length - state.position) fail('invalid_archive', 'Обрезаны параметры расширенного метода');
+  const params = archive.subarray(state.position, state.position + paramsSize);
+  state.position += paramsSize;
+  return { legacy: false, v2: false, compact: false, extended: true, method, originalSize, params, payload: archive.subarray(state.position), checksum };
 }
 
 function readV3Header(archive) {
@@ -2215,6 +2314,9 @@ export function decompress(archiveData) {
     const huffman = parseHuffman(header);
     const lzStream = decodeHuffman(header.payload, huffman.lengths, huffman.decodedSize);
     output = undeltaPCM16(lzssDecode(lzStream, header.originalSize));
+  } else if (header.method === 18) {
+    if (header.params.length !== 1 || ![2, 3].includes(header.params[0])) fail('invalid_archive', 'Некорректный порядок PCM-предиктора');
+    output = predictPCM16(contextBlocksDecode(header.payload, header.originalSize), header.params[0], true);
   } else if (header.method === 2) {
     const huffman = parseHuffman(header);
     if (huffman.decodedSize !== header.originalSize) fail('invalid_archive', 'Размер Хаффмана не совпадает с исходным');
@@ -2243,7 +2345,7 @@ export const formatInfo = {
   version: VERSION,
   headerSize: 5,
   storeHeaderSize: 5,
-  methods: { 0: 'store', 1: 'lzss+huffman', 2: 'huffman', 3: 'delta+lzss+huffman', 4: 'rle', 5: 'repeat', 6: 'transform+lzss+huffman', 7: 'record-context+bwt', 8: 'lz-token+huffman', 9: 'lzss', 10: 'mixed-rle', 11: 'compact-huffman', 12: 'small-lz', 13: 'bwt+mtf+huffman', 14: 'word-dictionary', 15: 'word-delta+bwt', 16: 'pcm16-delta+lzss+huffman' }
+  methods: { 0: 'store', 1: 'lzss+huffman', 2: 'huffman', 3: 'delta+lzss+huffman', 4: 'rle', 5: 'repeat', 6: 'transform+lzss+huffman', 7: 'record-context+bwt', 8: 'lz-token+huffman', 9: 'lzss', 10: 'mixed-rle', 11: 'compact-huffman', 12: 'small-lz', 13: 'bwt+mtf+huffman', 14: 'word-dictionary', 15: 'word-delta+bwt', 16: 'pcm16-delta+lzss+huffman', 18: 'pcm16-predictor+bwt' }
 };
 
 export const _testInternals = { lzssEncode, lzssDecode, smallLzEncode, smallLzDecode, wordDictionaryEncode, bwtEncode, bwtDecode, mtfRunsEncode, mtfRunsDecode, mtfBinaryEncode, mtfBinaryDecode, arithmeticEncode, arithmeticDecode, contextBlocksEncode, contextBlocksDecode, numericTransform, transposeBytes, untransposeBytes, chooseTransposeParameters, buildHuffman, decodeHuffman, lzTokenHuffmanEncode, lzTokenHuffmanDecode, chooseRecordStride };
