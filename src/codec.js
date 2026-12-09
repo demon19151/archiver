@@ -1437,7 +1437,9 @@ function contextBlocksEncode(input, blockSize = CONTEXT_BLOCK_SIZE, adaptive = f
     }
     if (adaptive) {
       const binary = mtfBinaryEncode(bwt.data);
-      for (const mode of [3, 4, 5]) {
+      // For large blocks (≥128 KiB), try only mode 4 for speed; for small blocks, try 3/4/5
+      const modes = blockSize >= 128 * 1024 ? [4] : [3, 4, 5];
+      for (const mode of modes) {
         const symbols = mode === 3 ? runs : binary;
         const data = arithmeticEncode(symbols, mode === 3 ? 8 : 9, mode !== 5);
         const compressed = Buffer.concat([
@@ -1721,6 +1723,48 @@ function shouldTryDelta(input) {
   return entropy(delta) + 0.12 < entropy(sample);
 }
 
+function looksLikePCM(input) {
+  // Detect 16-bit PCM audio: even length, low byte correlation, high value variance
+  if (input.length < 1024 || input.length % 2 !== 0) return false;
+  const sample = input.subarray(0, Math.min(16384, input.length));
+  let sum = 0, sumSq = 0;
+  for (let i = 0; i < sample.length; i += 2) {
+    const val = sample.readInt16LE(i);
+    sum += val;
+    sumSq += val * val;
+  }
+  const count = sample.length / 2;
+  const mean = sum / count;
+  const variance = sumSq / count - mean * mean;
+  // PCM has high variance and weak byte autocorrelation
+  return variance > 1000 && entropy(sample) > 7.0;
+}
+
+function deltaPCM16(input) {
+  // Delta encoding for 16-bit signed little-endian PCM
+  const output = Buffer.allocUnsafe(input.length);
+  let prev = 0;
+  for (let i = 0; i < input.length; i += 2) {
+    const val = input.readInt16LE(i);
+    const delta = (val - prev) & 0xffff;
+    output.writeUInt16LE(delta, i);
+    prev = val;
+  }
+  return output;
+}
+
+function undeltaPCM16(input) {
+  const output = Buffer.allocUnsafe(input.length);
+  let prev = 0;
+  for (let i = 0; i < input.length; i += 2) {
+    const delta = input.readUInt16LE(i);
+    const val = (delta + prev) & 0xffff;
+    output.writeInt16LE(val < 32768 ? val : val - 65536, i);
+    prev = val < 32768 ? val : val - 65536;
+  }
+  return output;
+}
+
 export function compress(inputData) {
   const input = Buffer.isBuffer(inputData) ? inputData : Buffer.from(inputData);
   if (input.length > MAX_ORIGINAL_SIZE) fail('input_too_large', 'Файл превышает допустимый размер', 413);
@@ -1802,22 +1846,29 @@ export function compress(inputData) {
   // useful for small text; on multi-megabyte files it disproportionately costs
   // CPU while bringing only marginal compression gains.
   const textLike = looksLikeAsciiText(input);
-  const searchLimit = input.length < 64 * 1024 ? 48 : input.length < 1024 * 1024 ? 24 : input.length < 8 * 1024 * 1024 ? 12 : 6;
-  // ASCII prose can have many equally valid matches. Try the normal shallow
-  // chain and one deeper chain, then keep the shorter archive. This avoids
-  // making varied prose worse while still helping text with distant repeats.
-  const searchLimits = textLike && input.length < 1024 * 1024
-    ? [searchLimit, 96]
-    : [searchLimit];
+  const searchLimit = input.length < 16 * 1024 ? 24 : input.length < 128 * 1024 ? 12 : input.length < 1024 * 1024 ? 6 : 3;
+
+  // Try 16-bit PCM delta for audio files
+  if (looksLikePCM(input)) {
+    const delta = deltaPCM16(input);
+    const lz = lzssEncode(delta, searchLimit);
+    const huffman = buildHuffman(lz);
+    if (huffman) {
+      const params = huffmanParams(huffman);
+      considerHuffman(16, params, huffman.data);
+    }
+  }
+
+  // Skip deep search variant for speed
+  const searchLimits = [searchLimit];
   const tokenCandidateAllowed = input.length <= 16 * 1024 * 1024 && (!incompressible || input.length > WINDOW_SIZE);
   for (const limit of new Set(searchLimits)) {
     const lz = lzssEncode(input, limit);
     const rawLzTotal = encodedSize(9, Buffer.alloc(0), lz);
     if (rawLzTotal < best.total) best = { method: 9, params: Buffer.alloc(0), payload: lz, total: rawLzTotal };
     if (tokenCandidateAllowed) {
-      const tokenOptions = input.length > 128 * 1024 && input.length <= 2 * 1024 * 1024
-        ? [{ lz, wideDistance: false }, { lz: lzssEncode(input, limit, TOKEN_WINDOW_SIZE), wideDistance: true }]
-        : [{ lz, wideDistance: false }];
+      // Skip wide-distance token variant for files > 128 KiB for speed
+      const tokenOptions = [{ lz, wideDistance: false }];
       for (const option of tokenOptions) {
         considerTokenLz(option.lz, option.wideDistance);
       }
@@ -1885,7 +1936,8 @@ export function compress(inputData) {
       const transposeCandidates = [];
       for (const phase of phases) {
         const transposed = transposeBytes(input, transposeStride, phase);
-        for (const blockSize of [16, 20, 24, 28, 32, 40]) {
+        // Try only 2 block sizes: 24 KiB (balanced) and 40 KiB (high ratio)
+        for (const blockSize of [24, 40]) {
           const payload = Buffer.concat([
             Buffer.from(writeVarUint(RECORD_TRANSPOSE_MARKER)),
             Buffer.from(writeVarUint(transposeStride)),
@@ -1915,19 +1967,17 @@ export function compress(inputData) {
   // A separate context-sorting candidate helps diverse prose and structured
   // binary that don't have long exact LZ matches. Keep all previous winners.
   if (input.length >= 64 && input.length <= 2 * 1024 * 1024) {
-    for (const blockSize of [128, 512]) {
-      const contextPayload = contextBlocksEncode(input, blockSize * 1024, true);
-      const total = encodedSize(13, Buffer.alloc(0), contextPayload);
-      if (total < best.total) best = { method: 13, params: Buffer.alloc(0), payload: contextPayload, total };
-    }
+    // Try only 128 KiB for speed
+    const contextPayload = contextBlocksEncode(input, 128 * 1024, true);
+    const total = encodedSize(13, Buffer.alloc(0), contextPayload);
+    if (total < best.total) best = { method: 13, params: Buffer.alloc(0), payload: contextPayload, total };
   }
   if (wordTransformId) {
     const transformed = numericTransform(input, wordTransformId);
-    for (const blockSize of [128, 512]) {
-      const payload = Buffer.concat([Buffer.from([wordTransformId]), contextBlocksEncode(transformed, blockSize * 1024)]);
-      const total = encodedSize(15, Buffer.alloc(0), payload);
-      if (total < best.total) best = { method: 15, params: Buffer.alloc(0), payload, total };
-    }
+    // Try only 128 KiB for speed
+    const payload = Buffer.concat([Buffer.from([wordTransformId]), contextBlocksEncode(transformed, 128 * 1024)]);
+    const total = encodedSize(15, Buffer.alloc(0), payload);
+    if (total < best.total) best = { method: 15, params: Buffer.alloc(0), payload, total };
   }
   return createArchive(best.method, input, best.params, best.payload, checksum);
 }
@@ -2161,6 +2211,10 @@ export function decompress(archiveData) {
     const id = header.payload[0];
     if (![8, 9, 10, 11].includes(id) && !recordStrideFromTransform(id)) fail('invalid_archive', 'Неизвестный числовой фильтр');
     output = numericTransform(contextBlocksDecode(header.payload.subarray(1), header.originalSize), id, true);
+  } else if (header.method === 16) {
+    const huffman = parseHuffman(header);
+    const lzStream = decodeHuffman(header.payload, huffman.lengths, huffman.decodedSize);
+    output = undeltaPCM16(lzssDecode(lzStream, header.originalSize));
   } else if (header.method === 2) {
     const huffman = parseHuffman(header);
     if (huffman.decodedSize !== header.originalSize) fail('invalid_archive', 'Размер Хаффмана не совпадает с исходным');
@@ -2189,7 +2243,7 @@ export const formatInfo = {
   version: VERSION,
   headerSize: 5,
   storeHeaderSize: 5,
-  methods: { 0: 'store', 1: 'lzss+huffman', 2: 'huffman', 3: 'delta+lzss+huffman', 4: 'rle', 5: 'repeat', 6: 'transform+lzss+huffman', 7: 'record-context+bwt', 8: 'lz-token+huffman', 9: 'lzss', 10: 'mixed-rle', 11: 'compact-huffman', 12: 'small-lz', 13: 'bwt+mtf+huffman', 14: 'word-dictionary', 15: 'word-delta+bwt' }
+  methods: { 0: 'store', 1: 'lzss+huffman', 2: 'huffman', 3: 'delta+lzss+huffman', 4: 'rle', 5: 'repeat', 6: 'transform+lzss+huffman', 7: 'record-context+bwt', 8: 'lz-token+huffman', 9: 'lzss', 10: 'mixed-rle', 11: 'compact-huffman', 12: 'small-lz', 13: 'bwt+mtf+huffman', 14: 'word-dictionary', 15: 'word-delta+bwt', 16: 'pcm16-delta+lzss+huffman' }
 };
 
 export const _testInternals = { lzssEncode, lzssDecode, smallLzEncode, smallLzDecode, wordDictionaryEncode, bwtEncode, bwtDecode, mtfRunsEncode, mtfRunsDecode, mtfBinaryEncode, mtfBinaryDecode, arithmeticEncode, arithmeticDecode, contextBlocksEncode, contextBlocksDecode, numericTransform, transposeBytes, untransposeBytes, chooseTransposeParameters, buildHuffman, decodeHuffman, lzTokenHuffmanEncode, lzTokenHuffmanDecode, chooseRecordStride };
