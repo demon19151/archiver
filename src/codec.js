@@ -1269,6 +1269,141 @@ function textTokenDecode(payload, outputSize) {
   return output;
 }
 
+function zigzagEncode(value) {
+  return value < 0 ? -value * 2 - 1 : value * 2;
+}
+
+function zigzagDecode(value) {
+  return value & 1 ? -Math.floor(value / 2) - 1 : value / 2;
+}
+
+function jsonTableEncode(input) {
+  let value;
+  try {
+    value = JSON.parse(input.toString('utf8'));
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(value) || value.length < 8 || !value.every(row => row && typeof row === 'object' && !Array.isArray(row))) return null;
+  const keys = Object.keys(value[0]);
+  if (!keys.length || keys.length > 64 || value.some(row => Object.keys(row).join('\0') !== keys.join('\0'))) return null;
+  const types = keys.map(key => {
+    const column = value.map(row => row[key]);
+    if (column.every(item => Number.isSafeInteger(item) && Math.abs(item) <= 0x7fffffff)) return 0;
+    if (column.every(item => typeof item === 'boolean')) return 1;
+    if (column.every(item => typeof item === 'string')) return 2;
+    return -1;
+  });
+  if (types.includes(-1)) return null;
+  const parts = [Buffer.from([1]), Buffer.from(writeVarUint(value.length)), Buffer.from(writeVarUint(keys.length))];
+  for (const key of keys) {
+    const bytes = Buffer.from(key);
+    parts.push(Buffer.from(writeVarUint(bytes.length)), bytes);
+  }
+  for (let column = 0; column < keys.length; column++) {
+    const type = types[column];
+    let metadata = [];
+    let raw;
+    if (type === 0) {
+      const values = value.map(row => row[keys[column]]);
+      const bytes = [];
+      let previous = 0;
+      for (const current of values) {
+        for (const part of writeVarUint(zigzagEncode(current - previous))) bytes.push(part);
+        previous = current;
+      }
+      raw = Buffer.from(bytes);
+    } else if (type === 1) {
+      raw = Buffer.alloc(Math.ceil(value.length / 8));
+      value.forEach((row, index) => { if (row[keys[column]]) raw[index >>> 3] |= 1 << (index & 7); });
+    } else {
+      const dictionary = [];
+      const indexes = new Map();
+      const indexStream = [];
+      for (const row of value) {
+        const text = row[keys[column]];
+        let index = indexes.get(text);
+        if (index === undefined) {
+          index = dictionary.length;
+          indexes.set(text, index);
+          dictionary.push(Buffer.from(text));
+        }
+        indexStream.push(...writeVarUint(index));
+      }
+      metadata = [Buffer.from(writeVarUint(dictionary.length))];
+      for (const word of dictionary) metadata.push(Buffer.from(writeVarUint(word.length)), word);
+      raw = Buffer.from(indexStream);
+    }
+    const coded = contextBlocksEncode(raw, 128 * 1024, true);
+    parts.push(Buffer.from([type]), ...metadata, Buffer.from(writeVarUint(raw.length)), Buffer.from(writeVarUint(coded.length)), coded);
+  }
+  return Buffer.concat(parts);
+}
+
+function jsonTableDecode(payload, outputSize) {
+  const state = { position: 0 };
+  if (payload[state.position++] !== 1) fail('invalid_archive', 'Неизвестная JSON-таблица');
+  const rows = readVarUint(payload, state);
+  const columnCount = readVarUint(payload, state);
+  if (!rows || !columnCount || columnCount > 64 || rows > MAX_ORIGINAL_SIZE) fail('invalid_archive', 'Некорректная JSON-таблица');
+  const keys = [];
+  for (let column = 0; column < columnCount; column++) {
+    const length = readVarUint(payload, state);
+    if (length > payload.length - state.position) fail('invalid_archive', 'Обрезан ключ JSON');
+    keys.push(payload.subarray(state.position, state.position + length).toString('utf8'));
+    state.position += length;
+  }
+  const columns = [];
+  for (let column = 0; column < columnCount; column++) {
+    const type = payload[state.position++];
+    if (![0, 1, 2].includes(type)) fail('invalid_archive', 'Некорректный тип поля JSON');
+    let dictionary = [];
+    if (type === 2) {
+      const count = readVarUint(payload, state);
+      if (!count || count > rows || count > 65535) fail('invalid_archive', 'Некорректный словарь JSON');
+      for (let index = 0; index < count; index++) {
+        const length = readVarUint(payload, state);
+        if (length > payload.length - state.position) fail('invalid_archive', 'Обрезано значение JSON');
+        dictionary.push(payload.subarray(state.position, state.position + length).toString('utf8'));
+        state.position += length;
+      }
+    }
+    const rawLength = readVarUint(payload, state);
+    const codedLength = readVarUint(payload, state);
+    if (rawLength > MAX_ORIGINAL_SIZE || codedLength > payload.length - state.position) fail('invalid_archive', 'Обрезан столбец JSON');
+    const raw = contextBlocksDecode(payload.subarray(state.position, state.position + codedLength), rawLength);
+    state.position += codedLength;
+    const values = [];
+    if (type === 0) {
+      const cursor = { position: 0 };
+      let previous = 0;
+      for (let index = 0; index < rows; index++) {
+        const delta = readVarUint(raw, cursor);
+        previous += zigzagDecode(delta);
+        values.push(previous);
+      }
+      if (cursor.position !== raw.length) fail('invalid_archive', 'Лишние числа JSON');
+    } else if (type === 1) {
+      if (raw.length !== Math.ceil(rows / 8)) fail('invalid_archive', 'Некорректные булевы значения JSON');
+      for (let index = 0; index < rows; index++) values.push(Boolean(raw[index >>> 3] & (1 << (index & 7))));
+    } else {
+      const cursor = { position: 0 };
+      for (let index = 0; index < rows; index++) {
+        const dictionaryIndex = readVarUint(raw, cursor);
+        if (dictionaryIndex >= dictionary.length) fail('invalid_archive', 'Некорректная ссылка JSON');
+        values.push(dictionary[dictionaryIndex]);
+      }
+      if (cursor.position !== raw.length) fail('invalid_archive', 'Лишние строки JSON');
+    }
+    columns.push(values);
+  }
+  if (state.position !== payload.length) fail('invalid_archive', 'Лишние данные JSON');
+  const value = Array.from({ length: rows }, (_, row) => Object.fromEntries(keys.map((key, column) => [key, columns[column][row]])));
+  const output = Buffer.from(JSON.stringify(value));
+  if (output.length !== outputSize) fail('invalid_archive', 'Размер JSON не совпадает');
+  return output;
+}
+
 function wordDictionaryDecode(payload, outputSize) {
   const state = { position: 0 };
   const count = readVarUint(payload, state);
@@ -2088,6 +2223,13 @@ export function compress(inputData) {
       }
     }
   }
+  if (input.length >= 4096 && input[0] === 91) {
+    const jsonPayload = jsonTableEncode(input);
+    if (jsonPayload) {
+      const total = encodedSize(21, Buffer.alloc(0), jsonPayload);
+      if (total < best.total) best = { method: 21, params: Buffer.alloc(0), payload: jsonPayload, total };
+    }
+  }
 
   // Keep the hash-chain effort proportional to file size. Deep matching is
   // useful for small text; on multi-megabyte files it disproportionately costs
@@ -2519,6 +2661,8 @@ export function decompress(archiveData) {
     output = csvColumnInverse(header.payload, header.originalSize, header.params);
   } else if (header.method === 20) {
     output = textTokenDecode(header.payload, header.originalSize);
+  } else if (header.method === 21) {
+    output = jsonTableDecode(header.payload, header.originalSize);
   } else if (header.method === 2) {
     const huffman = parseHuffman(header);
     if (huffman.decodedSize !== header.originalSize) fail('invalid_archive', 'Размер Хаффмана не совпадает с исходным');
@@ -2547,7 +2691,7 @@ export const formatInfo = {
   version: VERSION,
   headerSize: 5,
   storeHeaderSize: 5,
-  methods: { 0: 'store', 1: 'lzss+huffman', 2: 'huffman', 3: 'delta+lzss+huffman', 4: 'rle', 5: 'repeat', 6: 'transform+lzss+huffman', 7: 'record-context+bwt', 8: 'lz-token+huffman', 9: 'lzss', 10: 'mixed-rle', 11: 'compact-huffman', 12: 'small-lz', 13: 'bwt+mtf+huffman', 14: 'word-dictionary', 15: 'word-delta+bwt', 16: 'pcm16-delta+lzss+huffman', 18: 'pcm16-predictor+bwt', 19: 'csv-columns+bwt', 20: 'text-tokens+bwt' }
+  methods: { 0: 'store', 1: 'lzss+huffman', 2: 'huffman', 3: 'delta+lzss+huffman', 4: 'rle', 5: 'repeat', 6: 'transform+lzss+huffman', 7: 'record-context+bwt', 8: 'lz-token+huffman', 9: 'lzss', 10: 'mixed-rle', 11: 'compact-huffman', 12: 'small-lz', 13: 'bwt+mtf+huffman', 14: 'word-dictionary', 15: 'word-delta+bwt', 16: 'pcm16-delta+lzss+huffman', 18: 'pcm16-predictor+bwt', 19: 'csv-columns+bwt', 20: 'text-tokens+bwt', 21: 'json-table+bwt' }
 };
 
 export const _testInternals = { lzssEncode, lzssDecode, smallLzEncode, smallLzDecode, wordDictionaryEncode, textTokenEncode, bwtEncode, bwtDecode, mtfRunsEncode, mtfRunsDecode, mtfBinaryEncode, mtfBinaryDecode, arithmeticEncode, arithmeticDecode, contextBlocksEncode, contextBlocksDecode, numericTransform, transposeBytes, untransposeBytes, chooseTransposeParameters, buildHuffman, decodeHuffman, lzTokenHuffmanEncode, lzTokenHuffmanDecode, chooseRecordStride };
