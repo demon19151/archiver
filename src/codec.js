@@ -1050,19 +1050,29 @@ function looksLikeCsv(input) {
   let delimited = 0;
   let expectedColumns = 0;
   let numericRows = 0;
+  let delimiter = '';
+  const delimiterCounts = [',', ';', '\t'].map(character => ({ character, count: lines.reduce((sum, line) => sum + (line.split(character).length - 1), 0) }));
+  delimiterCounts.sort((a, b) => b.count - a.count);
+  delimiter = delimiterCounts[0].count ? delimiterCounts[0].character : '';
+  if (!delimiter) return false;
   for (const line of lines) {
-    const commas = (line.match(/,/g) || []).length;
-    const semicolons = (line.match(/;/g) || []).length;
-    const columns = commas + 1;
-    if (commas >= 1 || semicolons >= 1) {
+    const columns = line.split(delimiter).length;
+    if (columns >= 2) {
       if (!expectedColumns) expectedColumns = columns;
       if (columns === expectedColumns) {
         delimited++;
-        if (line.split(',').some(field => /^\s*-?\d+(?:\.\d+)?\s*$/.test(field))) numericRows++;
+        if (line.split(delimiter).some(field => /^\s*-?\d+(?:\.\d+)?\s*$/.test(field))) numericRows++;
       }
     }
   }
   return expectedColumns >= 2 && delimited / lines.length >= 0.85 && numericRows / lines.length >= 0.4;
+}
+
+function detectCsvDelimiter(lines) {
+  const candidates = [',', ';', '\t'];
+  return candidates
+    .map(character => ({ character, score: lines.reduce((sum, line) => sum + (line.split(character).length - 1), 0) }))
+    .sort((a, b) => b.score - a.score)[0].character;
 }
 
 function csvColumnTransform(input) {
@@ -1073,7 +1083,9 @@ function csvColumnTransform(input) {
   const trailingNewline = /(?:\r\n|\n)$/.test(text);
   const lines = text.split(/\r?\n/);
   if (lines.length < 4 || lines[lines.length - 1] === '') lines.pop();
-  const rows = lines.map(line => line.split(','));
+  const delimiter = detectCsvDelimiter(lines.slice(0, 64));
+  const delimiterId = delimiter === ',' ? 0 : delimiter === ';' ? 1 : 2;
+  const rows = lines.map(line => line.split(delimiter));
   const width = rows[0]?.length || 0;
   if (width < 2 || width > 64 || rows.some(row => row.length !== width || row.some(field => field.includes('\n')))) return null;
   const columns = Array.from({ length: width }, () => []);
@@ -1088,11 +1100,11 @@ function csvColumnTransform(input) {
     const encoded = contextBlocksEncode(data, 128 * 1024, true);
     parts.push(Buffer.from(writeVarUint(data.length)), Buffer.from(writeVarUint(encoded.length)), encoded);
   }
-  return { payload: Buffer.concat(parts), params: Buffer.from([newline, trailingNewline ? 1 : 0]) };
+  return { payload: Buffer.concat(parts), params: Buffer.from([newline, trailingNewline ? 1 : 0, delimiterId]) };
 }
 
 function csvColumnInverse(payload, outputSize, params) {
-  if (params.length !== 2 || ![1, 2].includes(params[0]) || params[1] > 1) fail('invalid_archive', 'Некорректные параметры CSV');
+  if ((params.length !== 2 && params.length !== 3) || ![1, 2].includes(params[0]) || params[1] > 1 || (params.length === 3 && params[2] > 2)) fail('invalid_archive', 'Некорректные параметры CSV');
   const state = { position: 0 };
   const width = readVarUint(payload, state);
   const rows = readVarUint(payload, state);
@@ -1120,9 +1132,12 @@ function csvColumnInverse(payload, outputSize, params) {
   });
   const lines = [];
   for (let row = 0; row < rows; row++) lines.push(fields.map(column => column[row]).join(','));
-  let text = lines.join(params[0] === 2 ? '\r\n' : '\n');
-  if (params[1]) text += params[0] === 2 ? '\r\n' : '\n';
-  const output = Buffer.from(text);
+  const delimiter = params.length === 2 ? ',' : [',', ';', '\t'][params[2]];
+  const newline = params[0] === 2 ? '\r\n' : '\n';
+  const text = fields.length ? Array.from({ length: rows }, (_, row) => fields.map(column => column[row]).join(delimiter)).join(newline) : '';
+  let restored = text;
+  if (params[1]) restored += newline;
+  const output = Buffer.from(restored);
   if (output.length !== outputSize) fail('invalid_archive', 'Размер CSV не совпадает');
   return output;
 }
