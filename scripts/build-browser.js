@@ -24,6 +24,7 @@ export async function buildBrowser(outfile = 'public/codec-worker.bundle.js') {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (process.argv.includes('--dist')) {
+    await buildBrowser('public/codec-worker.bundle.js');
     await mkdir('dist', { recursive: true });
     await cp('public', 'dist', { recursive: true });
     await buildBrowser('dist/codec-worker.bundle.js');
