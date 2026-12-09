@@ -1206,6 +1206,69 @@ function wordDictionaryEncode(input, searchLimit) {
   return Buffer.concat([...header, data]);
 }
 
+function textTokenEncode(input) {
+  const dictionary = wordDictionary(input);
+  if (!dictionary.length) return null;
+  const indexes = new Map(dictionary.map((word, index) => [word.toString('base64'), index]));
+  const tokens = [];
+  let literalStart = 0;
+  for (const match of textWordMatches(input)) {
+    const index = indexes.get(match.word.toString('base64'));
+    if (index === undefined) continue;
+    tokens.push(Buffer.from([0]), Buffer.from(writeVarUint(match.start - literalStart)), input.subarray(literalStart, match.start));
+    tokens.push(Buffer.from([1]), Buffer.from(writeVarUint(index)));
+    literalStart = match.end;
+  }
+  tokens.push(Buffer.from([0]), Buffer.from(writeVarUint(input.length - literalStart)), input.subarray(literalStart));
+  const tokenStream = Buffer.concat(tokens);
+  const coded = contextBlocksEncode(tokenStream, 128 * 1024, true);
+  const header = [Buffer.from(writeVarUint(dictionary.length))];
+  for (const word of dictionary) header.push(Buffer.from(writeVarUint(word.length)), word);
+  header.push(Buffer.from(writeVarUint(tokenStream.length)), Buffer.from(writeVarUint(coded.length)), coded);
+  return Buffer.concat(header);
+}
+
+function textTokenDecode(payload, outputSize) {
+  const state = { position: 0 };
+  const count = readVarUint(payload, state);
+  if (!count || count > 255) fail('invalid_archive', 'Некорректный текстовый словарь');
+  const dictionary = [];
+  for (let i = 0; i < count; i++) {
+    const length = readVarUint(payload, state);
+    if (length < 3 || length > payload.length - state.position) fail('invalid_archive', 'Некорректное слово в словаре');
+    dictionary.push(payload.subarray(state.position, state.position + length));
+    state.position += length;
+  }
+  const tokenSize = readVarUint(payload, state);
+  const codedLength = readVarUint(payload, state);
+  if (tokenSize > MAX_ORIGINAL_SIZE || codedLength > payload.length - state.position) fail('invalid_archive', 'Обрезан текстовый поток');
+  const tokenStream = contextBlocksDecode(payload.subarray(state.position, state.position + codedLength), tokenSize);
+  state.position += codedLength;
+  if (state.position !== payload.length) fail('invalid_archive', 'Лишние данные текстового потока');
+  const output = Buffer.alloc(outputSize);
+  const tokenState = { position: 0 };
+  let written = 0;
+  while (tokenState.position < tokenStream.length) {
+    const kind = tokenStream[tokenState.position++];
+    if (kind === 0) {
+      const length = readVarUint(tokenStream, tokenState);
+      if (length > tokenStream.length - tokenState.position || length > outputSize - written) fail('invalid_archive', 'Обрезан литеральный текстовый блок');
+      tokenStream.copy(output, written, tokenState.position, tokenState.position + length);
+      tokenState.position += length;
+      written += length;
+    } else if (kind === 1) {
+      const index = readVarUint(tokenStream, tokenState);
+      if (index >= dictionary.length || dictionary[index].length > outputSize - written) fail('invalid_archive', 'Некорректная ссылка на слово');
+      dictionary[index].copy(output, written);
+      written += dictionary[index].length;
+    } else {
+      fail('invalid_archive', 'Неизвестный текстовый токен');
+    }
+  }
+  if (written !== outputSize) fail('invalid_archive', 'Текстовый поток не совпадает с размером файла');
+  return output;
+}
+
 function wordDictionaryDecode(payload, outputSize) {
   const state = { position: 0 };
   const count = readVarUint(payload, state);
@@ -1560,7 +1623,7 @@ function contextBlocksEncode(input, blockSize = CONTEXT_BLOCK_SIZE, adaptive = f
     if (adaptive) {
       const binary = mtfBinaryEncode(bwt.data);
       // For large blocks (≥128 KiB), try only mode 4 for speed; for small blocks, try 3/4/5
-      const modes = blockSize >= 128 * 1024 ? [4] : [3, 4, 5];
+      const modes = [3, 4, 5];
       for (const mode of modes) {
         const symbols = mode === 3 ? runs : binary;
         const data = arithmeticEncode(symbols, mode === 3 ? 8 : 9, mode !== 5);
@@ -2168,6 +2231,14 @@ export function compress(inputData) {
       if (wordTotal < best.total) best = { method: 14, params: Buffer.alloc(0), payload: wordPayload, total: wordTotal };
     }
   }
+  const structuredText = input[0] === 123 || input[0] === 91;
+  if (textLike && !structuredText && input.length >= 16 * 1024 && input.length <= 2 * 1024 * 1024) {
+    const tokenPayload = textTokenEncode(input);
+    if (tokenPayload) {
+      const total = encodedSize(20, Buffer.alloc(0), tokenPayload);
+      if (total < best.total) best = { method: 20, params: Buffer.alloc(0), payload: tokenPayload, total };
+    }
+  }
   // A separate context-sorting candidate helps diverse prose and structured
   // binary that don't have long exact LZ matches. Keep all previous winners.
   if ((!strongEarlyWinner || naturalText) && input.length >= 64 && input.length <= 2 * 1024 * 1024) {
@@ -2446,6 +2517,8 @@ export function decompress(archiveData) {
     output = predictPCM16(contextBlocksDecode(header.payload, header.originalSize), header.params[0], true);
   } else if (header.method === 19) {
     output = csvColumnInverse(header.payload, header.originalSize, header.params);
+  } else if (header.method === 20) {
+    output = textTokenDecode(header.payload, header.originalSize);
   } else if (header.method === 2) {
     const huffman = parseHuffman(header);
     if (huffman.decodedSize !== header.originalSize) fail('invalid_archive', 'Размер Хаффмана не совпадает с исходным');
@@ -2474,7 +2547,7 @@ export const formatInfo = {
   version: VERSION,
   headerSize: 5,
   storeHeaderSize: 5,
-  methods: { 0: 'store', 1: 'lzss+huffman', 2: 'huffman', 3: 'delta+lzss+huffman', 4: 'rle', 5: 'repeat', 6: 'transform+lzss+huffman', 7: 'record-context+bwt', 8: 'lz-token+huffman', 9: 'lzss', 10: 'mixed-rle', 11: 'compact-huffman', 12: 'small-lz', 13: 'bwt+mtf+huffman', 14: 'word-dictionary', 15: 'word-delta+bwt', 16: 'pcm16-delta+lzss+huffman', 18: 'pcm16-predictor+bwt', 19: 'csv-columns+bwt' }
+  methods: { 0: 'store', 1: 'lzss+huffman', 2: 'huffman', 3: 'delta+lzss+huffman', 4: 'rle', 5: 'repeat', 6: 'transform+lzss+huffman', 7: 'record-context+bwt', 8: 'lz-token+huffman', 9: 'lzss', 10: 'mixed-rle', 11: 'compact-huffman', 12: 'small-lz', 13: 'bwt+mtf+huffman', 14: 'word-dictionary', 15: 'word-delta+bwt', 16: 'pcm16-delta+lzss+huffman', 18: 'pcm16-predictor+bwt', 19: 'csv-columns+bwt', 20: 'text-tokens+bwt' }
 };
 
-export const _testInternals = { lzssEncode, lzssDecode, smallLzEncode, smallLzDecode, wordDictionaryEncode, bwtEncode, bwtDecode, mtfRunsEncode, mtfRunsDecode, mtfBinaryEncode, mtfBinaryDecode, arithmeticEncode, arithmeticDecode, contextBlocksEncode, contextBlocksDecode, numericTransform, transposeBytes, untransposeBytes, chooseTransposeParameters, buildHuffman, decodeHuffman, lzTokenHuffmanEncode, lzTokenHuffmanDecode, chooseRecordStride };
+export const _testInternals = { lzssEncode, lzssDecode, smallLzEncode, smallLzDecode, wordDictionaryEncode, textTokenEncode, bwtEncode, bwtDecode, mtfRunsEncode, mtfRunsDecode, mtfBinaryEncode, mtfBinaryDecode, arithmeticEncode, arithmeticDecode, contextBlocksEncode, contextBlocksDecode, numericTransform, transposeBytes, untransposeBytes, chooseTransposeParameters, buildHuffman, decodeHuffman, lzTokenHuffmanEncode, lzTokenHuffmanDecode, chooseRecordStride };
