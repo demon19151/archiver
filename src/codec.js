@@ -1042,6 +1042,91 @@ function textWordMatches(input) {
   return matches;
 }
 
+function looksLikeCsv(input) {
+  const sample = input.subarray(0, Math.min(input.length, 16 * 1024)).toString('utf8');
+  if (!sample || sample.includes('\ufffd')) return false;
+  const lines = sample.split(/\r?\n/).filter(Boolean).slice(0, 64);
+  if (lines.length < 8) return false;
+  let delimited = 0;
+  let expectedColumns = 0;
+  let numericRows = 0;
+  for (const line of lines) {
+    const commas = (line.match(/,/g) || []).length;
+    const semicolons = (line.match(/;/g) || []).length;
+    const columns = commas + 1;
+    if (commas >= 1 || semicolons >= 1) {
+      if (!expectedColumns) expectedColumns = columns;
+      if (columns === expectedColumns) {
+        delimited++;
+        if (line.split(',').some(field => /^\s*-?\d+(?:\.\d+)?\s*$/.test(field))) numericRows++;
+      }
+    }
+  }
+  return expectedColumns >= 2 && delimited / lines.length >= 0.85 && numericRows / lines.length >= 0.4;
+}
+
+function csvColumnTransform(input) {
+  const text = input.toString('utf8');
+  if (text.includes('\ufffd')) return null;
+  if (text.includes('"')) return null;
+  const newline = text.includes('\r\n') ? 2 : 1;
+  const trailingNewline = /(?:\r\n|\n)$/.test(text);
+  const lines = text.split(/\r?\n/);
+  if (lines.length < 4 || lines[lines.length - 1] === '') lines.pop();
+  const rows = lines.map(line => line.split(','));
+  const width = rows[0]?.length || 0;
+  if (width < 2 || width > 64 || rows.some(row => row.length !== width || row.some(field => field.includes('\n')))) return null;
+  const columns = Array.from({ length: width }, () => []);
+  for (const row of rows) for (let column = 0; column < width; column++) {
+    const value = row[column];
+    const numeric = /^-?\d+(?:\.\d+)?$/.test(value);
+    columns[column].push(Buffer.from(`${numeric ? 'n' : 's'}${value}\0`));
+  }
+  const parts = [Buffer.from(writeVarUint(width)), Buffer.from(writeVarUint(rows.length))];
+  for (const column of columns) {
+    const data = Buffer.concat(column);
+    const encoded = contextBlocksEncode(data, 128 * 1024, true);
+    parts.push(Buffer.from(writeVarUint(data.length)), Buffer.from(writeVarUint(encoded.length)), encoded);
+  }
+  return { payload: Buffer.concat(parts), params: Buffer.from([newline, trailingNewline ? 1 : 0]) };
+}
+
+function csvColumnInverse(payload, outputSize, params) {
+  if (params.length !== 2 || ![1, 2].includes(params[0]) || params[1] > 1) fail('invalid_archive', 'Некорректные параметры CSV');
+  const state = { position: 0 };
+  const width = readVarUint(payload, state);
+  const rows = readVarUint(payload, state);
+  if (!width || width > 64 || !rows || rows > outputSize) fail('invalid_archive', 'Некорректный CSV-поток');
+  const columns = [];
+  for (let column = 0; column < width; column++) {
+    const length = readVarUint(payload, state);
+    const encodedLength = readVarUint(payload, state);
+    if (length > outputSize || encodedLength > payload.length - state.position) fail('invalid_archive', 'Обрезан CSV-столбец');
+    columns.push(contextBlocksDecode(payload.subarray(state.position, state.position + encodedLength), length));
+    state.position += encodedLength;
+  }
+  if (state.position !== payload.length) fail('invalid_archive', 'Лишние данные CSV');
+  const fields = columns.map(column => {
+    const result = [];
+    let start = 0;
+    while (start < column.length) {
+      const end = column.indexOf(0, start);
+      if (end < 1) fail('invalid_archive', 'Некорректное поле CSV');
+      result.push(column.subarray(start + 1, end).toString('utf8'));
+      start = end + 1;
+    }
+    if (result.length !== rows) fail('invalid_archive', 'Некорректное число строк CSV');
+    return result;
+  });
+  const lines = [];
+  for (let row = 0; row < rows; row++) lines.push(fields.map(column => column[row]).join(','));
+  let text = lines.join(params[0] === 2 ? '\r\n' : '\n');
+  if (params[1]) text += params[0] === 2 ? '\r\n' : '\n';
+  const output = Buffer.from(text);
+  if (output.length !== outputSize) fail('invalid_archive', 'Размер CSV не совпадает');
+  return output;
+}
+
 function wordDictionary(input) {
   const counts = new Map();
   for (const match of textWordMatches(input)) {
@@ -1568,6 +1653,13 @@ function chooseTransposeParameters(input, stride) {
   return phases.slice(0, Math.min(1, phases.length)).map(({ phase }) => phase);
 }
 
+function bwtProbeLooksUseful(input, blockSize, adaptive = false) {
+  if (input.length < 64 * 1024) return true;
+  const sample = input.subarray(0, Math.min(input.length, 32 * 1024));
+  const encoded = contextBlocksEncode(sample, Math.min(blockSize, 32 * 1024), adaptive);
+  return encoded.length + 12 < sample.length * 0.92;
+}
+
 function untransposeBytes(input, stride, phase = 0) {
   if (!Number.isInteger(stride) || stride < 1 || stride > 4096 || !Number.isInteger(phase) || phase < 0 || phase >= stride) fail('invalid_archive', 'Некорректные параметры транспонирования');
   const prefix = Math.min(phase, input.length);
@@ -1908,6 +2000,17 @@ export function compress(inputData) {
     if (rleTotal < best.total) best = { method: 4, params: Buffer.alloc(0), payload: rle, total: rleTotal };
   }
 
+  if (input.length >= 4096 && looksLikeCsv(input)) {
+    const csv = csvColumnTransform(input);
+    if (csv) {
+      const total = encodedSize(19, csv.params, csv.payload);
+      if (total < best.total) best = { method: 19, params: csv.params, payload: csv.payload, total };
+      if (best.method === 19 && best.total <= input.length * 0.75) {
+        return createArchive(best.method, input, best.params, best.payload, checksum);
+      }
+    }
+  }
+
   // Keep the hash-chain effort proportional to file size. Deep matching is
   // useful for small text; on multi-megabyte files it disproportionately costs
   // CPU while bringing only marginal compression gains.
@@ -1984,6 +2087,11 @@ export function compress(inputData) {
       considerHuffman(6, params, transformedHuffman.data);
     }
   }
+  // Once a cheap transform has already reduced the archive by at least 25%,
+  // the remaining full-file candidates are unlikely to repay their CPU cost.
+  // Keep a margin for record-aware data, where the dedicated path can still
+  // be substantially better than generic LZ.
+  const strongEarlyWinner = best.total <= input.length * 0.75;
   if (hasLongRuns(input)) {
     const headerSize = encodedSize(10, Buffer.alloc(0), Buffer.alloc(0));
     const mixed = mixedRleEncode(input, best.total - headerSize);
@@ -2015,8 +2123,10 @@ export function compress(inputData) {
       const transposeCandidates = [];
       for (const phase of phases) {
         const transposed = transposeBytes(input, transposeStride, phase);
+        if (!bwtProbeLooksUseful(transposed, input.length >= 256 * 1024 ? 32 * 1024 : 16 * 1024, true)) continue;
         // Try only 2 block sizes: 24 KiB (balanced) and 40 KiB (high ratio)
-        for (const blockSize of [24, 40]) {
+        const blockSizes = input.length >= 256 * 1024 ? [40] : [24, 40];
+        for (const blockSize of blockSizes) {
           const payload = Buffer.concat([
             Buffer.from(writeVarUint(RECORD_TRANSPOSE_MARKER)),
             Buffer.from(writeVarUint(transposeStride)),
@@ -2045,13 +2155,15 @@ export function compress(inputData) {
   }
   // A separate context-sorting candidate helps diverse prose and structured
   // binary that don't have long exact LZ matches. Keep all previous winners.
-  if (input.length >= 64 && input.length <= 2 * 1024 * 1024) {
+  if ((!strongEarlyWinner || naturalText) && input.length >= 64 && input.length <= 2 * 1024 * 1024) {
     // Larger blocks retain more long-range context in prose and structured
     // text. Binary data keeps the smaller block size for local adaptation.
     const contextBlockSize = naturalText ? 512 * 1024 : 128 * 1024;
-    const contextPayload = contextBlocksEncode(input, contextBlockSize, true);
-    const total = encodedSize(13, Buffer.alloc(0), contextPayload);
-    if (total < best.total) best = { method: 13, params: Buffer.alloc(0), payload: contextPayload, total };
+    if (bwtProbeLooksUseful(input, contextBlockSize, true)) {
+      const contextPayload = contextBlocksEncode(input, contextBlockSize, true);
+      const total = encodedSize(13, Buffer.alloc(0), contextPayload);
+      if (total < best.total) best = { method: 13, params: Buffer.alloc(0), payload: contextPayload, total };
+    }
   }
   if (wordTransformId) {
     const transformed = numericTransform(input, wordTransformId);
@@ -2317,6 +2429,8 @@ export function decompress(archiveData) {
   } else if (header.method === 18) {
     if (header.params.length !== 1 || ![2, 3].includes(header.params[0])) fail('invalid_archive', 'Некорректный порядок PCM-предиктора');
     output = predictPCM16(contextBlocksDecode(header.payload, header.originalSize), header.params[0], true);
+  } else if (header.method === 19) {
+    output = csvColumnInverse(header.payload, header.originalSize, header.params);
   } else if (header.method === 2) {
     const huffman = parseHuffman(header);
     if (huffman.decodedSize !== header.originalSize) fail('invalid_archive', 'Размер Хаффмана не совпадает с исходным');
@@ -2345,7 +2459,7 @@ export const formatInfo = {
   version: VERSION,
   headerSize: 5,
   storeHeaderSize: 5,
-  methods: { 0: 'store', 1: 'lzss+huffman', 2: 'huffman', 3: 'delta+lzss+huffman', 4: 'rle', 5: 'repeat', 6: 'transform+lzss+huffman', 7: 'record-context+bwt', 8: 'lz-token+huffman', 9: 'lzss', 10: 'mixed-rle', 11: 'compact-huffman', 12: 'small-lz', 13: 'bwt+mtf+huffman', 14: 'word-dictionary', 15: 'word-delta+bwt', 16: 'pcm16-delta+lzss+huffman', 18: 'pcm16-predictor+bwt' }
+  methods: { 0: 'store', 1: 'lzss+huffman', 2: 'huffman', 3: 'delta+lzss+huffman', 4: 'rle', 5: 'repeat', 6: 'transform+lzss+huffman', 7: 'record-context+bwt', 8: 'lz-token+huffman', 9: 'lzss', 10: 'mixed-rle', 11: 'compact-huffman', 12: 'small-lz', 13: 'bwt+mtf+huffman', 14: 'word-dictionary', 15: 'word-delta+bwt', 16: 'pcm16-delta+lzss+huffman', 18: 'pcm16-predictor+bwt', 19: 'csv-columns+bwt' }
 };
 
 export const _testInternals = { lzssEncode, lzssDecode, smallLzEncode, smallLzDecode, wordDictionaryEncode, bwtEncode, bwtDecode, mtfRunsEncode, mtfRunsDecode, mtfBinaryEncode, mtfBinaryDecode, arithmeticEncode, arithmeticDecode, contextBlocksEncode, contextBlocksDecode, numericTransform, transposeBytes, untransposeBytes, chooseTransposeParameters, buildHuffman, decodeHuffman, lzTokenHuffmanEncode, lzTokenHuffmanDecode, chooseRecordStride };
