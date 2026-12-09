@@ -2355,6 +2355,9 @@ export function compress(inputData) {
     if (jsonPayload) {
       const total = encodedSize(21, Buffer.alloc(0), jsonPayload);
       if (total < best.total) best = { method: 21, params: Buffer.alloc(0), payload: jsonPayload, total };
+      if (best.method === 21 && best.total <= input.length * 0.3) {
+        return createArchive(best.method, input, best.params, best.payload, checksum);
+      }
     }
   }
 
