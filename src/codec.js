@@ -1320,7 +1320,7 @@ function wordDictionaryEncode(input, searchLimit) {
   return Buffer.concat([...header, data]);
 }
 
-function textTokenEncode(input) {
+function textTokenEncode(input, blockSize = 128 * 1024) {
   const dictionary = wordDictionary(input);
   if (!dictionary.length) return null;
   const indexes = new Map(dictionary.map((word, index) => [word.toString('base64'), index]));
@@ -1335,7 +1335,7 @@ function textTokenEncode(input) {
   }
   tokens.push(Buffer.from([0]), Buffer.from(writeVarUint(input.length - literalStart)), input.subarray(literalStart));
   const tokenStream = Buffer.concat(tokens);
-  const coded = contextBlocksEncode(tokenStream, 128 * 1024, true);
+  const coded = contextBlocksEncode(tokenStream, blockSize, true);
   const header = [Buffer.from(writeVarUint(dictionary.length))];
   for (const word of dictionary) header.push(Buffer.from(writeVarUint(word.length)), word);
   header.push(Buffer.from(writeVarUint(tokenStream.length)), Buffer.from(writeVarUint(coded.length)), coded);
@@ -2498,7 +2498,8 @@ export function compress(inputData) {
   }
   const structuredText = input[0] === 123 || input[0] === 91;
   if (textLike && !structuredText && input.length >= 16 * 1024 && input.length <= 2 * 1024 * 1024) {
-    const tokenPayload = textTokenEncode(input);
+    const tokenBlockSize = input.length >= 128 * 1024 && input.length <= 512 * 1024 ? 256 * 1024 : 128 * 1024;
+    const tokenPayload = textTokenEncode(input, tokenBlockSize);
     if (tokenPayload) {
       const total = encodedSize(20, Buffer.alloc(0), tokenPayload);
       if (total < best.total) best = { method: 20, params: Buffer.alloc(0), payload: tokenPayload, total };
