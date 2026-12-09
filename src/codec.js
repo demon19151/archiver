@@ -1142,6 +1142,120 @@ function csvColumnInverse(payload, outputSize, params) {
   return output;
 }
 
+function csvTypedTransform(input) {
+  const text = input.toString('utf8');
+  if (text.includes('\ufffd') || text.includes('"')) return null;
+  const newline = text.includes('\r\n') ? 2 : 1;
+  const trailingNewline = /(?:\r\n|\n)$/.test(text);
+  const lines = text.split(/\r?\n/);
+  if (lines.length < 4 || lines[lines.length - 1] === '') lines.pop();
+  const delimiter = detectCsvDelimiter(lines.slice(0, 64));
+  const delimiterId = delimiter === ',' ? 0 : delimiter === ';' ? 1 : 2;
+  const rows = lines.map(line => line.split(delimiter));
+  const width = rows[0]?.length || 0;
+  if (width < 2 || width > 64 || rows.some(row => row.length !== width)) return null;
+  const parts = [Buffer.from(writeVarUint(width)), Buffer.from(writeVarUint(rows.length))];
+  for (let column = 0; column < width; column++) {
+    const values = rows.map(row => row[column]);
+    const integers = values.every(value => /^-?(?:0|[1-9]\d*)$/.test(value) && Number.isSafeInteger(Number(value)));
+    const booleans = values.every(value => value === 'true' || value === 'false');
+    let type = integers ? 0 : booleans ? 1 : 2;
+    let metadata = [];
+    let raw;
+    if (type === 0) {
+      const bytes = [];
+      let previous = 0;
+      for (const value of values) {
+        const current = Number(value);
+        for (const part of writeVarUint(zigzagEncode(current - previous))) bytes.push(part);
+        previous = current;
+      }
+      raw = Buffer.from(bytes);
+    } else if (type === 1) {
+      raw = Buffer.alloc(Math.ceil(values.length / 8));
+      values.forEach((value, index) => { if (value === 'true') raw[index >>> 3] |= 1 << (index & 7); });
+    } else {
+      const dictionary = [];
+      const indexes = new Map();
+      const indexBytes = [];
+      for (const value of values) {
+        let index = indexes.get(value);
+        if (index === undefined) {
+          index = dictionary.length;
+          indexes.set(value, index);
+          dictionary.push(Buffer.from(value));
+        }
+        indexBytes.push(...writeVarUint(index));
+      }
+      metadata.push(Buffer.from(writeVarUint(dictionary.length)));
+      for (const value of dictionary) metadata.push(Buffer.from(writeVarUint(value.length)), value);
+      raw = Buffer.from(indexBytes);
+    }
+    const coded = contextBlocksEncode(raw, 128 * 1024, true);
+    parts.push(Buffer.from([type]), ...metadata, Buffer.from(writeVarUint(raw.length)), Buffer.from(writeVarUint(coded.length)), coded);
+  }
+  return { payload: Buffer.concat(parts), params: Buffer.from([newline, trailingNewline ? 1 : 0, delimiterId]) };
+}
+
+function csvTypedInverse(payload, outputSize, params) {
+  if (params.length !== 3 || ![1, 2].includes(params[0]) || params[1] > 1 || params[2] > 2) fail('invalid_archive', 'Некорректные параметры типизированного CSV');
+  const state = { position: 0 };
+  const width = readVarUint(payload, state);
+  const rows = readVarUint(payload, state);
+  if (!width || width > 64 || !rows || rows > outputSize) fail('invalid_archive', 'Некорректная типизированная таблица CSV');
+  const columns = [];
+  for (let column = 0; column < width; column++) {
+    const type = payload[state.position++];
+    if (![0, 1, 2].includes(type)) fail('invalid_archive', 'Некорректный тип столбца CSV');
+    let dictionary = [];
+    if (type === 2) {
+      const count = readVarUint(payload, state);
+      if (!count || count > rows || count > 65535) fail('invalid_archive', 'Некорректный словарь столбца CSV');
+      for (let index = 0; index < count; index++) {
+        const length = readVarUint(payload, state);
+        if (length > payload.length - state.position) fail('invalid_archive', 'Обрезан словарь столбца CSV');
+        dictionary.push(payload.subarray(state.position, state.position + length).toString('utf8'));
+        state.position += length;
+      }
+    }
+    const rawLength = readVarUint(payload, state);
+    const codedLength = readVarUint(payload, state);
+    if (rawLength > MAX_ORIGINAL_SIZE || codedLength > payload.length - state.position) fail('invalid_archive', 'Обрезан столбец CSV');
+    const raw = contextBlocksDecode(payload.subarray(state.position, state.position + codedLength), rawLength);
+    state.position += codedLength;
+    const values = [];
+    if (type === 0) {
+      const cursor = { position: 0 };
+      let previous = 0;
+      for (let index = 0; index < rows; index++) {
+        previous += zigzagDecode(readVarUint(raw, cursor));
+        values.push(String(previous));
+      }
+      if (cursor.position !== raw.length) fail('invalid_archive', 'Лишние числа в столбце CSV');
+    } else if (type === 1) {
+      if (raw.length !== Math.ceil(rows / 8)) fail('invalid_archive', 'Некорректный boolean-столбец CSV');
+      for (let index = 0; index < rows; index++) values.push(raw[index >>> 3] & (1 << (index & 7)) ? 'true' : 'false');
+    } else {
+      const cursor = { position: 0 };
+      for (let index = 0; index < rows; index++) {
+        const dictionaryIndex = readVarUint(raw, cursor);
+        if (dictionaryIndex >= dictionary.length) fail('invalid_archive', 'Некорректная ссылка CSV');
+        values.push(dictionary[dictionaryIndex]);
+      }
+      if (cursor.position !== raw.length) fail('invalid_archive', 'Лишние строки в столбце CSV');
+    }
+    columns.push(values);
+  }
+  if (state.position !== payload.length) fail('invalid_archive', 'Лишние данные типизированного CSV');
+  const delimiter = [',', ';', '\t'][params[2]];
+  const newline = params[0] === 2 ? '\r\n' : '\n';
+  let text = Array.from({ length: rows }, (_, row) => columns.map(column => column[row]).join(delimiter)).join(newline);
+  if (params[1]) text += newline;
+  const output = Buffer.from(text);
+  if (output.length !== outputSize) fail('invalid_archive', 'Размер типизированного CSV не совпадает');
+  return output;
+}
+
 function wordDictionary(input) {
   const counts = new Map();
   for (const match of textWordMatches(input)) {
@@ -1284,6 +1398,10 @@ function jsonTableEncode(input) {
   } catch {
     return null;
   }
+  // The archive promises byte-exact restoration. The table decoder emits the
+  // canonical JSON representation, so formatted or differently escaped input
+  // must stay on the generic lossless path.
+  if (!Buffer.from(JSON.stringify(value)).equals(input)) return null;
   if (!Array.isArray(value) || value.length < 8 || !value.every(row => row && typeof row === 'object' && !Array.isArray(row))) return null;
   const keys = Object.keys(value[0]);
   if (!keys.length || keys.length > 64 || value.some(row => Object.keys(row).join('\0') !== keys.join('\0'))) return null;
@@ -2222,6 +2340,11 @@ export function compress(inputData) {
         return createArchive(best.method, input, best.params, best.payload, checksum);
       }
     }
+    const typedCsv = csvTypedTransform(input);
+    if (typedCsv) {
+      const total = encodedSize(22, typedCsv.params, typedCsv.payload);
+      if (total < best.total) best = { method: 22, params: typedCsv.params, payload: typedCsv.payload, total };
+    }
   }
   if (input.length >= 4096 && input[0] === 91) {
     const jsonPayload = jsonTableEncode(input);
@@ -2663,6 +2786,8 @@ export function decompress(archiveData) {
     output = textTokenDecode(header.payload, header.originalSize);
   } else if (header.method === 21) {
     output = jsonTableDecode(header.payload, header.originalSize);
+  } else if (header.method === 22) {
+    output = csvTypedInverse(header.payload, header.originalSize, header.params);
   } else if (header.method === 2) {
     const huffman = parseHuffman(header);
     if (huffman.decodedSize !== header.originalSize) fail('invalid_archive', 'Размер Хаффмана не совпадает с исходным');
@@ -2691,7 +2816,7 @@ export const formatInfo = {
   version: VERSION,
   headerSize: 5,
   storeHeaderSize: 5,
-  methods: { 0: 'store', 1: 'lzss+huffman', 2: 'huffman', 3: 'delta+lzss+huffman', 4: 'rle', 5: 'repeat', 6: 'transform+lzss+huffman', 7: 'record-context+bwt', 8: 'lz-token+huffman', 9: 'lzss', 10: 'mixed-rle', 11: 'compact-huffman', 12: 'small-lz', 13: 'bwt+mtf+huffman', 14: 'word-dictionary', 15: 'word-delta+bwt', 16: 'pcm16-delta+lzss+huffman', 18: 'pcm16-predictor+bwt', 19: 'csv-columns+bwt', 20: 'text-tokens+bwt', 21: 'json-table+bwt' }
+  methods: { 0: 'store', 1: 'lzss+huffman', 2: 'huffman', 3: 'delta+lzss+huffman', 4: 'rle', 5: 'repeat', 6: 'transform+lzss+huffman', 7: 'record-context+bwt', 8: 'lz-token+huffman', 9: 'lzss', 10: 'mixed-rle', 11: 'compact-huffman', 12: 'small-lz', 13: 'bwt+mtf+huffman', 14: 'word-dictionary', 15: 'word-delta+bwt', 16: 'pcm16-delta+lzss+huffman', 18: 'pcm16-predictor+bwt', 19: 'csv-columns+bwt', 20: 'text-tokens+bwt', 21: 'json-table+bwt', 22: 'csv-typed-columns+bwt' }
 };
 
-export const _testInternals = { lzssEncode, lzssDecode, smallLzEncode, smallLzDecode, wordDictionaryEncode, textTokenEncode, bwtEncode, bwtDecode, mtfRunsEncode, mtfRunsDecode, mtfBinaryEncode, mtfBinaryDecode, arithmeticEncode, arithmeticDecode, contextBlocksEncode, contextBlocksDecode, numericTransform, transposeBytes, untransposeBytes, chooseTransposeParameters, buildHuffman, decodeHuffman, lzTokenHuffmanEncode, lzTokenHuffmanDecode, chooseRecordStride };
+export const _testInternals = { lzssEncode, lzssDecode, smallLzEncode, smallLzDecode, wordDictionaryEncode, textTokenEncode, csvTypedTransform, bwtEncode, bwtDecode, mtfRunsEncode, mtfRunsDecode, mtfBinaryEncode, mtfBinaryDecode, arithmeticEncode, arithmeticDecode, contextBlocksEncode, contextBlocksDecode, numericTransform, transposeBytes, untransposeBytes, chooseTransposeParameters, buildHuffman, decodeHuffman, lzTokenHuffmanEncode, lzTokenHuffmanDecode, chooseRecordStride };
