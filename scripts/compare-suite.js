@@ -7,8 +7,20 @@ import { compress, decompress } from '../src/codec.js';
 import { compressionFixtures } from '../fixtures/compression.js';
 
 const ref = process.argv[2] || '8e18ef0';
-const source = execFileSync('git', ['show', `${ref}:src/codec.js`], { encoding: 'utf8' });
-const before = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
+// Load relative codec modules from the same revision, not the working tree.
+const moduleUrls = new Map();
+function revisionModule(path) {
+  if (moduleUrls.has(path)) return moduleUrls.get(path);
+  let source = execFileSync('git', ['show', `${ref}:${path}`], { encoding: 'utf8' });
+  source = source.replace(/from\s+(['"])(\.\/[^'"]+)\1/g, (match, quote, relative) => {
+    const target = join(path.slice(0, path.lastIndexOf('/')), relative).replaceAll('\\', '/');
+    return `from ${JSON.stringify(revisionModule(target))}`;
+  });
+  const url = `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`;
+  moduleUrls.set(path, url);
+  return url;
+}
+const before = await import(revisionModule('src/codec.js'));
 const fixtures = compressionFixtures().map(([name, input]) => [name, input, 'synthetic']);
 // Optional files and directories can be supplied; no filename-based codec rules.
 async function addInput(path) {
