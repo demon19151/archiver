@@ -1,6 +1,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { ppmEncode, ppmDecode } from './ppm.js';
+import { ppmEncode, ppmDecode, ppmHighEncode, ppmHighDecode } from './ppm.js';
 import { contextEncode, contextDecode } from './context-model.js';
+import { mixedContextEncode, mixedContextDecode } from './context-mixer.js';
 
 export const MAX_ORIGINAL_SIZE = 128 * 1024 * 1024;
 const MAGIC = Buffer.from('SARC');
@@ -848,6 +849,86 @@ function groupedLzEncode(input, stream, wide = false) {
     }
   }, wide);
   return { params: best.params, payload };
+}
+
+// Shortest-path parsing prices matches in the final grouped-Huffman alphabet,
+// rather than the intermediate byte-oriented LZSS representation. The graph
+// includes short nearby matches even when a longer far-away match exists.
+function costLzEncode(input, seedStream, wide = false) {
+  const n = input.length, window = wide ? TOKEN_WINDOW_SIZE : WINDOW_SIZE;
+  const tf = new Uint32Array(285).fill(1), df = new Uint32Array(19).fill(1);
+  walkLzssTokens(input, seedStream, (literal, distance, length) => {
+    tf[distance ? 256 + LZ_LENGTH_SLOT[length] : literal]++;
+    if (distance) df[31 - Math.clz32(distance)]++;
+  }, wide);
+  const tc = huffmanCodesFromFrequencies(tf), dc = huffmanCodesFromFrequencies(df);
+  if (!tc || !dc) return null;
+  const head = new Int32Array(65536).fill(-1), previous = new Int32Array(window).fill(-1);
+  const costs = new Float64Array(n + 1).fill(Infinity);
+  const lengths = new Uint16Array(n + 1), distances = new Uint32Array(n + 1);
+  costs[0] = 0;
+  const lengthCost = Uint8Array.from({ length: 259 }, (_, length) => {
+    const slot = LZ_LENGTH_SLOT[length];
+    return tc.lengths[256 + slot] + LZ_LENGTH_EXTRA[slot];
+  });
+  for (let at = 0; at < n; at++) {
+    const cost = costs[at];
+    const literalCost = cost + tc.lengths[input[at]];
+    if (literalCost < costs[at + 1]) {
+      costs[at + 1] = literalCost; lengths[at + 1] = 1; distances[at + 1] = 0;
+    }
+    if (at + 2 >= n) continue;
+    const hash = hash3(input, at);
+    let candidate = head[hash], examined = 0, longest = 2;
+    const max = Math.min(MAX_MATCH, n - at);
+    while (candidate >= 0 && at - candidate <= window && examined++ < 64) {
+      let length = 0;
+      if (input[candidate] === input[at] && input[candidate + 1] === input[at + 1] && input[candidate + 2] === input[at + 2]) {
+        while (length < max && input[candidate + length] === input[at + length]) length++;
+      }
+      if (length > longest) {
+        const distance = at - candidate, slot = 31 - Math.clz32(distance);
+        const matchCost = cost + dc.lengths[slot] + slot;
+        for (let size = longest + 1; size <= length; size++) {
+          // Keep all short lengths and range boundaries, plus the longest
+          // match. This bounds parsing work on very repetitive megabyte files.
+          if (size > 48 && size !== length && LZ_LENGTH_SLOT[size] === LZ_LENGTH_SLOT[size + 1]) continue;
+          const total = matchCost + lengthCost[size];
+          if (total < costs[at + size]) {
+            costs[at + size] = total; lengths[at + size] = size; distances[at + size] = distance;
+          }
+        }
+        longest = length;
+        if (length === max) break;
+      }
+      const older = previous[candidate & (window - 1)];
+      if (older >= candidate) break;
+      candidate = older;
+    }
+    previous[at & (window - 1)] = head[hash];
+    head[hash] = at;
+  }
+  const path = [];
+  for (let end = n; end > 0; end -= lengths[end]) {
+    if (!lengths[end]) return null;
+    path.push(end);
+  }
+  const output = Buffer.alloc(n * 2 + Math.ceil(n / 8) + 16);
+  let written = 0, position = 0, flagPosition = 0, flags = 0, bit = 0;
+  for (let index = path.length - 1; index >= 0; index--) {
+    if (!bit) { flagPosition = written++; flags = 0; }
+    const end = path[index], length = lengths[end], distance = distances[end];
+    if (!distance) { flags |= 1 << bit; output[written++] = input[position]; }
+    else {
+      if (wide) for (const byte of writeVarUint(distance)) output[written++] = byte;
+      else { output[written++] = (distance - 1) & 255; output[written++] = (distance - 1) >>> 8; }
+      output[written++] = length - 3;
+    }
+    position += length;
+    output[flagPosition] = flags;
+    bit = (bit + 1) & 7;
+  }
+  return output.subarray(0, written);
 }
 
 function groupedLzDecode(payload, params, outputSize) {
@@ -2664,7 +2745,8 @@ function looksLikeText(input) {
   const text = sample.toString('utf8');
   // A sample can end halfway through a UTF-8 sequence. Ignore only that
   // trailing replacement; replacements in the middle indicate binary data.
-  if (text.includes('\ufffd') && !text.endsWith('\ufffd')) return false;
+  const validSample = text.endsWith('\ufffd') ? text.slice(0, -1) : text;
+  if (validSample.includes('\ufffd')) return false;
   let printable = 0;
   let letters = 0;
   for (const character of text) {
@@ -2786,7 +2868,7 @@ export function compress(inputData) {
   return compressInternal(inputData, true);
 }
 
-function compressInternal(inputData, allowPdf) {
+function compressInternal(inputData, allowPdf, allowSegments = true) {
   const input = Buffer.isBuffer(inputData) ? inputData : Buffer.from(inputData);
   if (input.length > MAX_ORIGINAL_SIZE) fail('input_too_large', 'Файл превышает допустимый размер', 413);
   // The empty archive has a dedicated one-byte representation. Zero bytes
@@ -3001,11 +3083,6 @@ function compressInternal(inputData, allowPdf) {
       considerHuffman(6, params, transformedHuffman.data);
     }
   }
-  // Once a cheap transform has already reduced the archive by at least 25%,
-  // the remaining full-file candidates are unlikely to repay their CPU cost.
-  // Keep a margin for record-aware data, where the dedicated path can still
-  // be substantially better than generic LZ.
-  const strongEarlyWinner = best.total <= input.length * 0.5;
   if (hasLongRuns(input)) {
     const headerSize = encodedSize(10, Buffer.alloc(0), Buffer.alloc(0));
     const mixed = mixedRleEncode(input, best.total - headerSize);
@@ -3093,7 +3170,8 @@ function compressInternal(inputData, allowPdf) {
   if (input.length >= 64 && input.length <= 2 * 1024 * 1024) {
     // Larger blocks retain more long-range context in prose and structured
     // text. Binary data keeps the smaller block size for local adaptation.
-    const contextBlockSize = naturalText ? 512 * 1024 : input.length < 64 * 1024 ? Math.min(40 * 1024, Math.max(20 * 1024, input.length)) : 128 * 1024;
+    const smallBlockKiB = [20,24,28,32,40].find(size => input.length <= size * 1024) || 40;
+    const contextBlockSize = naturalText ? 512 * 1024 : input.length < 64 * 1024 ? smallBlockKiB * 1024 : 128 * 1024;
     if (bwtProbeLooksUseful(input, contextBlockSize, true)) {
       const contextPayload = contextBlocksEncode(input, contextBlockSize, true);
       const total = encodedSize(13, Buffer.alloc(0), contextPayload);
@@ -3119,6 +3197,50 @@ function compressInternal(inputData, allowPdf) {
       const payload = contextEncode(input, smoothing, limit);
       const total = encodedSize(28, params, payload);
       if (total < best.total) best = { method: 28, params, payload, total };
+    }
+  }
+  // Keep earlier candidates: a stronger model is useful only when its entire
+  // archive (including parameters) beats the existing winner.
+  if (input.length >= 64 && input.length <= 32 * 1024) {
+    const payload = mixedContextEncode(input), params = Buffer.alloc(0);
+    const total = encodedSize(30, params, payload);
+    if (total < best.total) best = { method: 30, params, payload, total };
+  }
+  if (naturalText && input.length > 16 * 1024 && input.length <= 1024 * 1024 && best.total > input.length * 0.02) {
+    for (const order of [4,5]) {
+      const params = Buffer.from([order]), payload = ppmHighEncode(input, order);
+      const total = encodedSize(29, params, payload);
+      if (total < best.total) best = { method: 29, params, payload, total };
+    }
+  }
+  if (input.length >= 4096 && input.length <= 1024 * 1024 && [0,8,9,26].includes(best.method)) {
+    for (const wide of input.length > WINDOW_SIZE ? [false,true] : [false]) {
+      const seed = lzssEncode(input, 24, wide ? TOKEN_WINDOW_SIZE : WINDOW_SIZE);
+      const parsed = costLzEncode(input, seed, wide);
+      if (!parsed) continue;
+      const candidate = groupedLzEncode(input, parsed, wide);
+      if (!candidate) continue;
+      const total = encodedSize(26, candidate.params, candidate.payload);
+      if (total < best.total) best = { method: 26, ...candidate, total };
+    }
+  }
+  // Mixed files may contain text, noise and padding in separate regions. Only
+  // run local encoders when full-file windows actually differ in entropy.
+  if (allowSegments && input.length >= 128 * 1024 && input.length <= 1024 * 1024) {
+    let minEntropy = 8, maxEntropy = 0;
+    for (let start = 0; start < input.length; start += 32 * 1024) {
+      const value = entropy(input.subarray(start, Math.min(input.length, start + 8192)));
+      minEntropy = Math.min(minEntropy, value); maxEntropy = Math.max(maxEntropy, value);
+    }
+    if (maxEntropy - minEntropy > 2) {
+      const parts = [];
+      for (let start = 0; start < input.length; start += 32 * 1024) {
+        const chunk = compressInternal(input.subarray(start, Math.min(input.length, start + 32 * 1024)), false, false);
+        parts.push(Buffer.from(writeVarUint(chunk.length)), chunk);
+      }
+      const params = Buffer.alloc(0), payload = Buffer.concat(parts);
+      const total = encodedSize(31, params, payload);
+      if (total < best.total) best = { method: 31, params, payload, total };
     }
   }
   return createArchive(best.method, input, best.params, best.payload, checksum);
@@ -3400,6 +3522,33 @@ export function decompress(archiveData) {
     if (header.params.length !== 2 || ![1, 2, 4].includes(header.params[0]) || ![12,16,128].includes(header.params[1]) || header.originalSize > 16 * 1024) fail('invalid_archive', 'Некорректные параметры контекстной модели');
     try { output = contextDecode(header.payload, header.originalSize, header.params[0], header.params[1]); }
     catch { fail('invalid_archive', 'Некорректный контекстный поток'); }
+  } else if (header.method === 29) {
+    if (header.params.length !== 1 || ![4,5].includes(header.params[0]) || header.originalSize > 1024 * 1024) fail('invalid_archive', 'Некорректные параметры PPM');
+    try { output = ppmHighDecode(header.payload, header.originalSize, header.params[0]); }
+    catch { fail('invalid_archive', 'Некорректный поток PPM'); }
+  } else if (header.method === 30) {
+    if (header.params.length || header.originalSize > 32 * 1024) fail('invalid_archive', 'Некорректные параметры модели');
+    try { output = mixedContextDecode(header.payload, header.originalSize); }
+    catch { fail('invalid_archive', 'Некорректный контекстный поток'); }
+  } else if (header.method === 31) {
+    if (header.params.length || header.originalSize < 128 * 1024 || header.originalSize > 1024 * 1024) fail('invalid_archive', 'Некорректные параметры блочного архива');
+    output = Buffer.alloc(header.originalSize);
+    const state = { position: 0 };
+    for (let start = 0; start < output.length; start += 32 * 1024) {
+      const size = readVarUint(header.payload, state);
+      if (!size || size > header.payload.length - state.position) fail('invalid_archive', 'Обрезанный блочный архив');
+      const bytes = header.payload.subarray(state.position, state.position + size);
+      state.position += size;
+      const expected = Math.min(32 * 1024, output.length - start);
+      if (size > 2) {
+        const inner = readHeader(bytes);
+        if ([25,31].includes(inner.method) || inner.originalSize !== expected) fail('invalid_archive', 'Некорректный вложенный блок');
+      }
+      const restored = decompress(bytes);
+      if (restored.length !== expected) fail('invalid_archive', 'Некорректный размер вложенного блока');
+      restored.copy(output, start);
+    }
+    if (state.position !== header.payload.length) fail('invalid_archive', 'Лишние данные блочного архива');
   } else if (header.method === 25) {
     if (header.params.length < 2) fail('invalid_archive', 'Некорректные параметры PDF ASCII85');
     const state = { position: 0 };
@@ -3441,7 +3590,7 @@ export const formatInfo = {
   version: VERSION,
   headerSize: 5,
   storeHeaderSize: 5,
-  methods: { 0: 'store', 1: 'lzss+huffman', 2: 'huffman', 3: 'delta+lzss+huffman', 4: 'rle', 5: 'repeat', 6: 'transform+lzss+huffman', 7: 'record-context+bwt', 8: 'lz-token+huffman', 9: 'lzss', 10: 'mixed-rle', 11: 'compact-huffman', 12: 'small-lz', 13: 'bwt+mtf+huffman', 14: 'word-dictionary', 15: 'word-delta+bwt', 16: 'pcm16-delta+lzss+huffman', 18: 'pcm16-predictor+bwt', 19: 'csv-columns+bwt', 20: 'text-tokens+bwt', 21: 'json-table+bwt', 22: 'csv-typed-columns+bwt', 23: 'phrase-dictionary+bwt', 24: 'ads-txt+bwt', 25: 'pdf-ascii85+inner', 26: 'grouped-lz+huffman', 27: 'ppm', 28: 'byte-context' }
+  methods: { 0: 'store', 1: 'lzss+huffman', 2: 'huffman', 3: 'delta+lzss+huffman', 4: 'rle', 5: 'repeat', 6: 'transform+lzss+huffman', 7: 'record-context+bwt', 8: 'lz-token+huffman', 9: 'lzss', 10: 'mixed-rle', 11: 'compact-huffman', 12: 'small-lz', 13: 'bwt+mtf+huffman', 14: 'word-dictionary', 15: 'word-delta+bwt', 16: 'pcm16-delta+lzss+huffman', 18: 'pcm16-predictor+bwt', 19: 'csv-columns+bwt', 20: 'text-tokens+bwt', 21: 'json-table+bwt', 22: 'csv-typed-columns+bwt', 23: 'phrase-dictionary+bwt', 24: 'ads-txt+bwt', 25: 'pdf-ascii85+inner', 26: 'grouped-lz+huffman', 27: 'ppm', 28: 'byte-context', 29: 'ppm-high', 30: 'mixed-context', 31: 'segmented' }
 };
 
-export const _testInternals = { groupedLzEncode, groupedLzDecode, lzssEncode, lzssDecode, smallLzEncode, smallLzDecode, wordDictionaryEncode, textTokenEncode, phraseDictionaryEncode, adsTxtEncode, csvTypedTransform, bwtEncode, bwtDecode, mtfRunsEncode, mtfRunsDecode, mtfBinaryEncode, mtfBinaryDecode, arithmeticEncode, arithmeticDecode, contextBlocksEncode, contextBlocksDecode, numericTransform, transposeBytes, untransposeBytes, chooseTransposeParameters, buildHuffman, decodeHuffman, lzTokenHuffmanEncode, lzTokenHuffmanDecode, chooseRecordStride, pdfAscii85Transform, pdfAscii85Restore };
+export const _testInternals = { costLzEncode, groupedLzEncode, groupedLzDecode, lzssEncode, lzssDecode, smallLzEncode, smallLzDecode, wordDictionaryEncode, textTokenEncode, phraseDictionaryEncode, adsTxtEncode, csvTypedTransform, bwtEncode, bwtDecode, mtfRunsEncode, mtfRunsDecode, mtfBinaryEncode, mtfBinaryDecode, arithmeticEncode, arithmeticDecode, contextBlocksEncode, contextBlocksDecode, numericTransform, transposeBytes, untransposeBytes, chooseTransposeParameters, buildHuffman, decodeHuffman, lzTokenHuffmanEncode, lzTokenHuffmanDecode, chooseRecordStride, pdfAscii85Transform, pdfAscii85Restore };

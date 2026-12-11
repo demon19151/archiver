@@ -1,7 +1,7 @@
 // Finite-context prediction with escape/exclusion, written without a platform
 // compression API. Both directions use integer 32-bit arithmetic intervals.
-function processPpm(input, outputSize, order, decoding) {
-  if (![1, 2, 3].includes(order)) throw new Error('Invalid PPM order');
+function processPpm(input, outputSize, order, decoding, modern = false) {
+  if (!(modern ? [4, 5] : [1, 2, 3]).includes(order)) throw new Error('Invalid PPM order');
   const models = Array.from({ length: order + 1 }, () => new Map());
   const excluded = new Uint8Array(256);
   const output = decoding ? new Uint8Array(outputSize) : [];
@@ -38,28 +38,30 @@ function processPpm(input, outputSize, order, decoding) {
   for (let at = 0; at < outputSize; at++) {
     excluded.fill(0);
     let symbol = decoding ? -1 : input[at];
-    let found = false;
+    let found = false, foundLevel = 0;
     const depth = Math.min(order, at);
     for (let level = depth; level >= 0; level--) {
-      const key = level ? history & (2 ** (level * 8) - 1) : 0;
+      const key = level ? history % (2 ** (level * 8)) : 0;
       const model = models[level].get(key);
       if (!model) continue;
       let total = 0, escape = 0;
       for (const [value, frequency] of model) {
-        if (!excluded[value]) { total += frequency; escape++; }
+        if (!excluded[value]) { total += modern ? frequency * 2 - 1 : frequency; escape++; }
       }
       if (!escape) continue;
       const scaled = decoding ? target(total + escape) : -1;
       let cumulative = 0;
       for (const [value, frequency] of model) {
         if (excluded[value]) continue;
-        if (decoding ? scaled < cumulative + frequency : value === symbol) {
-          interval(cumulative, frequency, total + escape);
+        const weight = modern ? frequency * 2 - 1 : frequency;
+        if (decoding ? scaled < cumulative + weight : value === symbol) {
+          interval(cumulative, weight, total + escape);
           symbol = value;
           found = true;
+          foundLevel = level;
           break;
         }
-        cumulative += frequency;
+        cumulative += weight;
       }
       if (found) break;
       interval(total, escape, total + escape);
@@ -83,17 +85,23 @@ function processPpm(input, outputSize, order, decoding) {
       if (!found) throw new Error('Invalid PPM symbol');
     }
     if (decoding) output[at] = symbol;
-    for (let level = 0; level <= depth; level++) {
-      const key = level ? history & (2 ** (level * 8) - 1) : 0;
+    // Update exclusion avoids inflating low-order frequencies with events that
+    // were already predicted by a longer context. Cap newly created contexts
+    // instead of resetting learned statistics on long documents.
+    for (let level = modern ? foundLevel : 0; level <= depth; level++) {
+      const key = level ? history % (2 ** (level * 8)) : 0;
       let model = models[level].get(key);
-      if (!model) { model = new Map(); models[level].set(key, model); }
+      if (!model) {
+        if (modern && models[level].size >= 65536) continue;
+        model = new Map(); models[level].set(key, model);
+      }
       model.set(symbol, (model.get(symbol) || 0) + 1);
       // Bound counters while keeping rare symbols available for exclusion.
       if (model.get(symbol) >= 1024) {
         for (const [value, frequency] of model) model.set(value, (frequency + 1) >>> 1);
       }
     }
-    history = ((history << 8) | symbol) & 0xffffff;
+    history = (history % (modern ? 2 ** 32 : 65536)) * 256 + symbol;
   }
   if (!decoding) {
     pending++; emit(low < 0x40000000 ? 0 : 1);
@@ -110,5 +118,15 @@ export function ppmEncode(input, order = 3) {
 export function ppmDecode(input, outputSize, order = 3) {
   const output = processPpm(input, outputSize, order, true);
   if (!ppmEncode(output, order).equals(input)) throw new Error('Invalid PPM termination');
+  return output;
+}
+
+export function ppmHighEncode(input, order = 5) {
+  return processPpm(input, input.length, order, false, true);
+}
+
+export function ppmHighDecode(input, outputSize, order = 5) {
+  const output = processPpm(input, outputSize, order, true, true);
+  if (!ppmHighEncode(output, order).equals(input)) throw new Error('Invalid high-order PPM termination');
   return output;
 }

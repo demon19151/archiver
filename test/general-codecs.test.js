@@ -4,6 +4,10 @@ import { createHash } from 'node:crypto';
 import { compress, decompress, ArchiveError, _testInternals as codec } from '../src/codec.js';
 import { ppmEncode, ppmDecode } from '../src/ppm.js';
 import { contextEncode, contextDecode } from '../src/context-model.js';
+import { ppmHighEncode, ppmHighDecode } from '../src/ppm.js';
+import { mixedContextEncode, mixedContextDecode } from '../src/context-mixer.js';
+import { randomBytes } from '../fixtures/compression.js';
+import { generalityFixtures } from '../fixtures/generality.js';
 
 function varint(value) {
   const output = [];
@@ -86,4 +90,62 @@ test('PDF transform competes with other methods and preserves ASCII85 boundaries
   const bytes = compress(input);
   assert.deepEqual(decompress(bytes), input);
   assert.throws(() => decompress(bytes.subarray(0, -1)), ArchiveError);
+});
+
+test('higher-order PPM and mixed prediction handle multilingual text, overlap and corruption', () => {
+  const input = Buffer.concat([
+    generalityFixtures(0x23418765)[1][1].subarray(0, 12000),
+    Buffer.alloc(3000, 97), randomBytes(500, 0x921572ab)
+  ]);
+  for (const order of [4,5]) {
+    const data = ppmHighEncode(input, order);
+    assert.deepEqual(ppmHighDecode(data, input.length, order), input);
+    const bytes = archive(29, input, Buffer.from([order]), data);
+    assert.deepEqual(decompress(bytes), input);
+    assert.throws(() => decompress(bytes.subarray(0, -1)), ArchiveError);
+    assert.throws(() => decompress(Buffer.concat([bytes, Buffer.from([0])])), ArchiveError);
+  }
+  const data = mixedContextEncode(input), bytes = archive(30, input, Buffer.alloc(0), data);
+  assert.deepEqual(mixedContextDecode(data, input.length), input);
+  assert.deepEqual(decompress(bytes), input);
+  assert.throws(() => decompress(bytes.subarray(0, -1)), ArchiveError);
+  const broken = Buffer.from(bytes); broken[broken.length - 1] ^= 1;
+  assert.throws(() => decompress(broken), ArchiveError);
+});
+
+test('cost-based LZ parsing preserves nearby, distant and overlapping references', () => {
+  const seed = randomBytes(17000, 0x7612358a);
+  const input = Buffer.concat([seed, Buffer.from('abracadabra '.repeat(300)), randomBytes(70000), seed, Buffer.alloc(2000, 42)]);
+  for (const wide of [false,true]) {
+    const greedy = codec.lzssEncode(input, 24, wide ? 262144 : 65536);
+    const stream = codec.costLzEncode(input, greedy, wide);
+    const candidate = codec.groupedLzEncode(input, stream, wide);
+    assert.deepEqual(decompress(archive(26, input, candidate.params, candidate.payload)), input);
+  }
+});
+
+test('nonstandard binary lengths always use a decodable BWT block size', () => {
+  for (const length of [21017, 25031, 29009, 33013, 39019, 52003]) {
+    const input = Buffer.alloc(length);
+    for (let at = 0; at < length; at++) input[at] = (at * 17 + Math.floor(at / 197)) & 255;
+    assert.deepEqual(decompress(compress(input)), input, `binary length ${length}`);
+  }
+});
+
+test('segmented archives restore mixed regions and reject recursive or trailing records', () => {
+  const input = Buffer.concat([randomBytes(32768), Buffer.alloc(32768), randomBytes(32768,321), Buffer.alloc(32768,19)]);
+  const parts = [];
+  for (let at = 0; at < input.length; at += 32768) {
+    const chunk = compress(input.subarray(at, at + 32768));
+    parts.push(varint(chunk.length), chunk);
+  }
+  const bytes = archive(31, input, Buffer.alloc(0), Buffer.concat(parts));
+  assert.deepEqual(decompress(bytes), input);
+  assert.throws(() => decompress(bytes.subarray(0,-1)), ArchiveError);
+  assert.throws(() => decompress(Buffer.concat([bytes,Buffer.from([0])])), ArchiveError);
+  for (const value of [0,127,255]) {
+    const extended = Buffer.concat([input,Buffer.from([value])]);
+    const tail = compress(Buffer.from([value]));
+    assert.deepEqual(decompress(archive(31,extended,Buffer.alloc(0),Buffer.concat([...parts,varint(tail.length),tail]))),extended);
+  }
 });

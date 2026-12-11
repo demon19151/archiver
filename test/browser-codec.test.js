@@ -9,6 +9,10 @@ import { performance } from 'node:perf_hooks';
 import { buildBrowser } from '../scripts/build-browser.js';
 import { compress, decompress } from '../src/codec.js';
 import { compressionFixtures } from '../fixtures/compression.js';
+import { generalityFixtures } from '../fixtures/generality.js';
+import { ppmHighEncode } from '../src/ppm.js';
+import { mixedContextEncode } from '../src/context-mixer.js';
+import { createHash } from 'node:crypto';
 
 test('browser worker produces server-compatible archives, including large files', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'opencode', 'browser-codec-'));
@@ -50,6 +54,16 @@ test('browser worker produces server-compatible archives, including large files'
       assert.deepEqual(browserArchive, compress(input), 'browser and server archives must match');
       assert.deepEqual(decompress(browserArchive), input);
       assert.deepEqual(callWorker('decompress', compress(input)), input);
+    }
+    const unicode = generalityFixtures(0x98765432)[1][1].subarray(0,20000);
+    const varint = value => {
+      const bytes = [];
+      do { bytes.push((value & 127) | (value >= 128 ? 128 : 0)); value = Math.floor(value / 128); } while (value);
+      return Buffer.from(bytes);
+    };
+    for (const [method,params,payload] of [[29,Buffer.from([5]),ppmHighEncode(unicode,5)],[30,Buffer.alloc(0),mixedContextEncode(unicode)]]) {
+      const bytes = Buffer.concat([Buffer.from([0xef,method]),varint(unicode.length),createHash('sha256').update(unicode).digest().subarray(0,4),varint(params.length),params,payload]);
+      assert.deepEqual(callWorker('decompress', bytes), unicode);
     }
 
     const corrupt = compress(Buffer.from('checksum verification'));
