@@ -10,6 +10,7 @@ import { buildBrowser } from '../scripts/build-browser.js';
 import { compress, decompress } from '../src/codec.js';
 import { compressionFixtures } from '../fixtures/compression.js';
 import { generalityFixtures } from '../fixtures/generality.js';
+import { makeWav } from '../fixtures/audio.js';
 import { ppmHighEncode } from '../src/ppm.js';
 import { mixedContextEncode } from '../src/context-mixer.js';
 import { createHash } from 'node:crypto';
@@ -40,6 +41,9 @@ test('browser worker produces server-compatible archives, including large files'
       Buffer.from('abcabcabcabc!'),
       Buffer.from(Array.from({ length: 18 }, (_, id) => `<row id="${id}" city="Москва">Привет café ${id * 7} 📦</row>\n`).join('')),
       Buffer.from('token Huffman compression has repeated phrases. '.repeat(500)),
+      makeWav({width:24, frames:5000}),
+      generalityFixtures().find(([name]) => name === 'binary-records-new')[1],
+      generalityFixtures().find(([name]) => name === 'nested-json')[1],
       Buffer.concat([Buffer.from('long-distance repeated data. '.repeat(4096)), randomBytes(80 * 1024), Buffer.from('long-distance repeated data. '.repeat(4096))]),
       randomBytes(1024 * 1024),
       Buffer.concat([Buffer.from('II*\0'), Buffer.alloc(8 * 1024 * 1024, 37)])

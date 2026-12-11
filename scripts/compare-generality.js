@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { compress, decompress } from '../src/codec.js';
 import { generalityFixtures } from '../fixtures/generality.js';
+import { audioFixtures } from '../fixtures/audio.js';
 
 const ref = process.argv[2] || '3a5507d';
 const urls = new Map();
@@ -18,7 +19,10 @@ function revisionModule(path) {
 }
 const previous = await import(revisionModule('src/codec.js'));
 const fixtures = [...generalityFixtures(), ...generalityFixtures(0x1a2b3c4d).map(([name, bytes]) => [`holdout-${name}`, bytes])];
-for (const path of process.argv.slice(3)) fixtures.push([path, await readFile(path)]);
+for (const path of process.argv.slice(3)) {
+  if (path === '--audio') fixtures.push(...audioFixtures().map(([name,bytes])=>[`wav-${name}`,bytes]));
+  else fixtures.push([path, await readFile(path)]);
+}
 let beforeBytes = 0, afterBytes = 0, improved = 0, beforeTime = 0, afterTime = 0;
 console.log('Fixture\tInput\tBefore\tAfter\tBefore ms\tAfter ms');
 for (const [name, input] of fixtures) {

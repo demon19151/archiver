@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { ppmEncode, ppmDecode, ppmHighEncode, ppmHighDecode } from './ppm.js';
 import { contextEncode, contextDecode } from './context-model.js';
 import { mixedContextEncode, mixedContextDecode } from './context-mixer.js';
+import { wavLayout, pcmRiceEncode, pcmRiceDecode } from './pcm-rice.js';
 
 export const MAX_ORIGINAL_SIZE = 128 * 1024 * 1024;
 const MAGIC = Buffer.from('SARC');
@@ -529,10 +530,11 @@ function lzTokenHuffmanEncode(input, lzStream, wideDistance = false) {
   }
   const paramsBytes = 3 + tokenFrequencies.reduce((count, frequency) => count + (frequency ? 3 : 0), 0)
     + distanceFrequencies.reduce((count, frequency) => count + (frequency ? 2 : 0), 0);
-  const estimatedPayloadSize = writeVarUint(paramsBytes).length + paramsBytes + Math.ceil(totalBits / 8);
-  const estimatedArchiveSize = 1 + writeVarUint(input.length).length + 4
-    + writeVarUint(estimatedPayloadSize).length + estimatedPayloadSize;
-  if (estimatedArchiveSize >= input.length + 5) return null;
+  const estimatedPayloadSize = 1 + writeVarUint(paramsBytes).length + paramsBytes + Math.ceil(totalBits / 8);
+  const estimatedArchiveSize = 1 + writeVarUint(input.length).length + 4 + estimatedPayloadSize;
+  const staticBitsEstimate = tokenCount * 9 + distanceFrequencies.reduce((sum, count) => sum + count * 5, 0) + extraBits;
+  const staticArchiveSize = 1 + writeVarUint(input.length).length + 4 + 1 + 1 + 2 + Math.ceil(staticBitsEstimate / 8);
+  if (Math.min(estimatedArchiveSize, staticArchiveSize) >= input.length + 5) return null;
   const bitstream = Buffer.alloc(Math.ceil(totalBits / 8));
   let bitPosition = 0;
   const writeBits = (value, count) => {
@@ -586,7 +588,7 @@ function lzTokenHuffmanEncode(input, lzStream, wideDistance = false) {
       if (distanceFrequencies[symbol]) staticBits += distanceFrequencies[symbol] * 5;
     }
     const staticPayloadSize = Math.ceil(staticBits / 8);
-    if (staticPayloadSize < params.length + bitstream.length) {
+    if (1 + 2 + staticPayloadSize < writeVarUint(params.length).length + params.length + bitstream.length) {
       const staticStream = Buffer.alloc(staticPayloadSize);
       let staticBitPos = 0;
       const writeStaticBits = (value, count) => {
@@ -1072,6 +1074,9 @@ function chooseRecordStride(input) {
   if (input.length < 8 * 1024 || input.length > 2 * 1024 * 1024) return 0;
   const sampleSize = Math.min(input.length, 8192);
   const center = Math.floor((input.length - sampleSize) / 2);
+  // A stride changes the delta histogram, not the unfiltered histogram. Cache
+  // the latter per sample start instead of scanning it for every row period.
+  const originalEntropies = new Map();
   let bestStride = 0;
   let bestGain = 0.35;
   const strideGains = new Map();
@@ -1082,7 +1087,11 @@ function chooseRecordStride(input) {
       input.subarray(Math.floor(center / stride) * stride, Math.floor(center / stride) * stride + sampleSize),
       input.subarray(Math.floor((input.length - sampleSize) / stride) * stride, Math.floor((input.length - sampleSize) / stride) * stride + sampleSize)
     ];
-    const gains = alignedSamples.map(sample => entropy(sample) - entropy(deltaStride(sample, stride)));
+    const gains = alignedSamples.map(sample => {
+      const start = sample.byteOffset;
+      if (!originalEntropies.has(start)) originalEntropies.set(start, entropy(sample));
+      return originalEntropies.get(start) - entropy(deltaStride(sample, stride));
+    });
     gains.sort((a, b) => a - b);
     const stableGain = gains[0];
     strideGains.set(stride, stableGain);
@@ -1356,7 +1365,9 @@ function csvColumnTransform(input) {
   const newline = text.includes('\r\n') ? 2 : 1;
   const trailingNewline = /(?:\r\n|\n)$/.test(text);
   const lines = text.split(/\r?\n/);
-  if (lines.length < 4 || lines[lines.length - 1] === '') lines.pop();
+  if (lines.join(newline === 2 ? '\r\n' : '\n') !== text || text.includes('\0')) return null;
+  if (lines[lines.length - 1] === '') lines.pop();
+  if (lines.length < 4) return null;
   const delimiter = detectCsvDelimiter(lines.slice(0, 64));
   const delimiterId = delimiter === ',' ? 0 : delimiter === ';' ? 1 : 2;
   const rows = lines.map(line => line.split(delimiter));
@@ -1404,8 +1415,6 @@ function csvColumnInverse(payload, outputSize, params) {
     if (result.length !== rows) fail('invalid_archive', 'Некорректное число строк CSV');
     return result;
   });
-  const lines = [];
-  for (let row = 0; row < rows; row++) lines.push(fields.map(column => column[row]).join(','));
   const delimiter = params.length === 2 ? ',' : [',', ';', '\t'][params[2]];
   const newline = params[0] === 2 ? '\r\n' : '\n';
   const text = fields.length ? Array.from({ length: rows }, (_, row) => fields.map(column => column[row]).join(delimiter)).join(newline) : '';
@@ -1422,7 +1431,9 @@ function csvTypedTransform(input) {
   const newline = text.includes('\r\n') ? 2 : 1;
   const trailingNewline = /(?:\r\n|\n)$/.test(text);
   const lines = text.split(/\r?\n/);
-  if (lines.length < 4 || lines[lines.length - 1] === '') lines.pop();
+  if (lines.join(newline === 2 ? '\r\n' : '\n') !== text) return null;
+  if (lines[lines.length - 1] === '') lines.pop();
+  if (lines.length < 4) return null;
   const delimiter = detectCsvDelimiter(lines.slice(0, 64));
   const delimiterId = delimiter === ',' ? 0 : delimiter === ';' ? 1 : 2;
   const rows = lines.map(line => line.split(delimiter));
@@ -1431,7 +1442,9 @@ function csvTypedTransform(input) {
   const parts = [Buffer.from(writeVarUint(width)), Buffer.from(writeVarUint(rows.length))];
   for (let column = 0; column < width; column++) {
     const values = rows.map(row => row[column]);
-    const integers = values.every(value => /^-?(?:0|[1-9]\d*)$/.test(value) && Number.isSafeInteger(Number(value)));
+    // The archive varint is bounded to five bytes. Wider decimal integers and
+    // negative zero stay in the string dictionary to preserve their spelling.
+    const integers = values.every(value => /^-?(?:0|[1-9]\d*)$/.test(value) && value !== '-0' && Number.isSafeInteger(Number(value)) && Math.abs(Number(value)) <= 0x7fffffff);
     const booleans = values.every(value => value === 'true' || value === 'false');
     let type = integers ? 0 : booleans ? 1 : 2;
     let metadata = [];
@@ -1455,6 +1468,7 @@ function csvTypedTransform(input) {
       for (const value of values) {
         let index = indexes.get(value);
         if (index === undefined) {
+          if (dictionary.length >= 65535) return null;
           index = dictionary.length;
           indexes.set(value, index);
           dictionary.push(Buffer.from(value));
@@ -1530,9 +1544,9 @@ function csvTypedInverse(payload, outputSize, params) {
   return output;
 }
 
-function wordDictionary(input) {
+function wordDictionary(input, matches = textWordMatches(input)) {
   const counts = new Map();
-  for (const match of textWordMatches(input)) {
+  for (const match of matches) {
     const key = match.word.toString('base64');
     const entry = counts.get(key);
     if (entry) entry.count++;
@@ -1552,20 +1566,32 @@ function wordDictionary(input) {
     .map(entry => entry.word);
 }
 
-function wordDictionaryEncode(input, searchLimit) {
-  const dictionary = wordDictionary(input);
-  if (!dictionary.length) return null;
+function wordTokenStream(input, dictionary, matches) {
   const indexes = new Map(dictionary.map((word, index) => [word.toString('base64'), index]));
-  const tokens = [];
-  let literalStart = 0;
-  for (const match of textWordMatches(input)) {
+  const output = Buffer.allocUnsafe(input.length * 3 + 16);
+  let written = 0, literalStart = 0;
+  const varint = value => {
+    while (value >= 128) { output[written++] = (value & 127) | 128; value = Math.floor(value / 128); }
+    output[written++] = value;
+  };
+  const literal = end => {
+    output[written++] = 0; varint(end - literalStart);
+    input.copy(output, written, literalStart, end); written += end - literalStart;
+  };
+  for (const match of matches) {
     const index = indexes.get(match.word.toString('base64'));
     if (index === undefined) continue;
-    tokens.push(Buffer.from([0]), Buffer.from(writeVarUint(match.start - literalStart)), input.subarray(literalStart, match.start), Buffer.from([1]), Buffer.from(writeVarUint(index)));
-    literalStart = match.end;
+    literal(match.start); output[written++] = 1; varint(index); literalStart = match.end;
   }
-  tokens.push(Buffer.from([0]), Buffer.from(writeVarUint(input.length - literalStart)), input.subarray(literalStart));
-  const tokenStream = Buffer.concat(tokens);
+  literal(input.length);
+  return output.subarray(0, written);
+}
+
+function wordDictionaryEncode(input, searchLimit, analysis) {
+  const matches = analysis?.matches ?? textWordMatches(input);
+  const dictionary = analysis?.dictionary ?? wordDictionary(input, matches);
+  if (!dictionary.length) return null;
+  const tokenStream = wordTokenStream(input, dictionary, matches);
 
   const lz = lzssEncode(tokenStream, Math.max(searchLimit, 96));
   let type = 0;
@@ -1594,30 +1620,81 @@ function wordDictionaryEncode(input, searchLimit) {
   return Buffer.concat([...header, data]);
 }
 
-function chooseTextDictionary(input) {
-  return wordDictionary(input);
-}
-
-function textTokenEncode(input, blockSize = 128 * 1024) {
-  const dictionary = chooseTextDictionary(input);
+function textTokenEncode(input, blockSize = 128 * 1024, analysis) {
+  const matches = analysis?.matches ?? textWordMatches(input);
+  const dictionary = analysis?.dictionary ?? wordDictionary(input, matches);
   if (!dictionary?.length) return null;
-  const indexes = new Map(dictionary.map((word, index) => [word.toString('base64'), index]));
-  const tokens = [];
-  let literalStart = 0;
-  for (const match of textWordMatches(input)) {
-    const index = indexes.get(match.word.toString('base64'));
-    if (index === undefined) continue;
-    tokens.push(Buffer.from([0]), Buffer.from(writeVarUint(match.start - literalStart)), input.subarray(literalStart, match.start));
-    tokens.push(Buffer.from([1]), Buffer.from(writeVarUint(index)));
-    literalStart = match.end;
-  }
-  tokens.push(Buffer.from([0]), Buffer.from(writeVarUint(input.length - literalStart)), input.subarray(literalStart));
-  const tokenStream = Buffer.concat(tokens);
+  const tokenStream = wordTokenStream(input, dictionary, matches);
   const coded = contextBlocksEncode(tokenStream, blockSize, true);
   const header = [Buffer.from(writeVarUint(dictionary.length))];
   for (const word of dictionary) header.push(Buffer.from(writeVarUint(word.length)), word);
   header.push(Buffer.from(writeVarUint(tokenStream.length)), Buffer.from(writeVarUint(coded.length)), coded);
   return Buffer.concat(header);
+}
+
+// Dictionary and byte tokens share one compressed stream, so the dictionary
+// itself benefits from BWT. Frequent words need two bytes without separate
+// literal-span headers around every occurrence.
+function packedTextEncode(input, analysis, budget = Infinity) {
+  const matches = analysis?.matches ?? textWordMatches(input);
+  const dictionary = (analysis?.dictionary ?? wordDictionary(input, matches)).slice(0, 192);
+  if (!dictionary.length) return null;
+  const indexes = new Map(dictionary.map((word, index) => [word.toString('base64'), index]));
+  const header = [Buffer.from(writeVarUint(dictionary.length))];
+  for (const word of dictionary) header.push(Buffer.from(writeVarUint(word.length)), word);
+  const tokens = Buffer.alloc(input.length * 2 + 16);
+  let written = 0, position = 0;
+  const literal = end => {
+    while (position < end) {
+      const byte = input[position++]; tokens[written++] = byte;
+      if (byte === 255) tokens[written++] = 255;
+    }
+  };
+  for (const match of matches) {
+    const index = indexes.get(match.word.toString('base64'));
+    if (index === undefined) continue;
+    literal(match.start); tokens[written++] = 255; tokens[written++] = index; position = match.end;
+  }
+  literal(input.length);
+  const raw = Buffer.concat([...header, tokens.subarray(0, written)]);
+  const params = Buffer.from(writeVarUint(raw.length));
+  const coded = contextBlocksEncode(raw, 512 * 1024, true, budget - params.length);
+  return coded ? { params, payload: coded } : null;
+}
+
+function packedTextDecode(payload, params, outputSize) {
+  const parameter = { position: 0 }, rawSize = readVarUint(params, parameter);
+  if (parameter.position !== params.length || rawSize > outputSize * 2 + 65536) fail('invalid_archive', 'Некорректный размер словарного потока');
+  const raw = contextBlocksDecode(payload, rawSize), state = { position: 0 };
+  const count = readVarUint(raw, state);
+  if (!count || count > 192) fail('invalid_archive', 'Некорректный словарь текста');
+  const dictionary = [];
+  for (let index = 0; index < count; index++) {
+    const length = readVarUint(raw, state);
+    if (length < 3 || length > raw.length - state.position) fail('invalid_archive', 'Обрезанный словарь текста');
+    dictionary.push(raw.subarray(state.position, state.position + length)); state.position += length;
+  }
+  const output = Buffer.alloc(outputSize);
+  let written = 0;
+  while (state.position < raw.length) {
+    const byte = raw[state.position++];
+    if (byte !== 255) {
+      if (written >= output.length) fail('invalid_archive', 'Лишние данные текста');
+      output[written++] = byte;
+    } else {
+      if (state.position >= raw.length) fail('invalid_archive', 'Обрезанный маркер текста');
+      const index = raw[state.position++];
+      if (index === 255) {
+        if (written >= output.length) fail('invalid_archive', 'Лишние данные текста');
+        output[written++] = 255;
+      } else {
+        if (index >= dictionary.length || dictionary[index].length > output.length - written) fail('invalid_archive', 'Некорректная ссылка текста');
+        dictionary[index].copy(output, written); written += dictionary[index].length;
+      }
+    }
+  }
+  if (written !== outputSize) fail('invalid_archive', 'Размер текста не совпадает');
+  return output;
 }
 
 function phraseDictionaryEncode(input) {
@@ -2016,7 +2093,10 @@ function jsonTableEncode(input) {
   if (!Buffer.from(JSON.stringify(value)).equals(input)) return null;
   if (!Array.isArray(value) || value.length < 8 || !value.every(row => row && typeof row === 'object' && !Array.isArray(row))) return null;
   const keys = Object.keys(value[0]);
-  if (!keys.length || keys.length > 64 || value.some(row => Object.keys(row).join('\0') !== keys.join('\0'))) return null;
+  if (!keys.length || keys.length > 64 || keys.some(key => Buffer.from(key).toString('utf8') !== key) || value.some(row => {
+    const current = Object.keys(row);
+    return current.length !== keys.length || current.some((key,index) => key !== keys[index]);
+  })) return null;
   const types = keys.map(key => {
     const column = value.map(row => row[key]);
     if (column.every(item => Number.isSafeInteger(item) && Math.abs(item) <= 0x7fffffff)) return 0;
@@ -2052,8 +2132,10 @@ function jsonTableEncode(input) {
       const indexStream = [];
       for (const row of value) {
         const text = row[keys[column]];
+        if (Buffer.from(text).toString('utf8') !== text) return null;
         let index = indexes.get(text);
         if (index === undefined) {
+          if (dictionary.length >= 65535) return null;
           index = dictionary.length;
           indexes.set(text, index);
           dictionary.push(Buffer.from(text));
@@ -2380,12 +2462,12 @@ function mtfBinaryDecode(symbols, outputSize) {
 }
 
 function arithmeticContext(symbol, contextual) {
-  return contextual ? Math.min(9, symbol < 2 ? symbol : 2 + Math.floor(Math.log2(symbol))) : 0;
+  return contextual ? Math.min(9, symbol < 2 ? symbol : 33 - Math.clz32(symbol)) : 0;
 }
 
 // Integer 32-bit arithmetic intervals, 12-bit adaptive binary probabilities.
 // Products stay below 2^44 and are exact JavaScript integers. No platform codec.
-function arithmeticEncode(symbols, width, contextual) {
+function arithmeticEncode(symbols, width, contextual, budget = Infinity) {
   const probabilities = new Uint16Array(10 * 1024);
   probabilities.fill(2048);
   const output = [];
@@ -2415,6 +2497,7 @@ function arithmeticEncode(symbols, width, contextual) {
       node = node * 2 + bit;
     }
     context = arithmeticContext(symbol, contextual);
+    if (output.length >= budget) return null;
   }
   pending++; emit(low < 0x40000000 ? 0 : 1);
   if (bits) output.push(byte << (8 - bits));
@@ -2463,13 +2546,36 @@ function arithmeticDecode(data, count, width, contextual) {
   return output;
 }
 
-function contextBlocksEncode(input, blockSize = CONTEXT_BLOCK_SIZE, adaptive = false) {
+function mtfStreams(input) {
+  const alphabet = Uint8Array.from({ length: 256 }, (_, at) => at);
+  const runs = [], binary = [];
+  let zeros = 0;
+  const flush = () => {
+    if (!zeros) return;
+    runs.push(0, ...writeVarUint(zeros));
+    while (zeros) { zeros--; binary.push(zeros & 1); zeros = Math.floor(zeros / 2); }
+  };
+  for (const byte of input) {
+    let rank = 0;
+    while (alphabet[rank] !== byte) rank++;
+    if (!rank) { zeros++; continue; }
+    flush(); runs.push(rank); binary.push(rank + 1);
+    for (let at = rank; at > 0; at--) alphabet[at] = alphabet[at - 1];
+    alphabet[0] = byte;
+  }
+  flush();
+  return { runs: Buffer.from(runs), binary: Uint16Array.from(binary) };
+}
+
+function contextBlocksEncode(input, blockSize = CONTEXT_BLOCK_SIZE, adaptive = false, budget = Infinity) {
   const count = Math.ceil(input.length / blockSize);
   const parts = [Buffer.from(writeVarUint(blockSize)), Buffer.from(writeVarUint(count))];
+  let total = parts[0].length + parts[1].length;
   for (let start = 0; start < input.length; start += blockSize) {
     const block = input.subarray(start, Math.min(input.length, start + blockSize));
     const bwt = bwtEncode(block);
-    const runs = mtfRunsEncode(bwt.data);
+    const streams = adaptive ? mtfStreams(bwt.data) : null;
+    const runs = streams ? streams.runs : mtfRunsEncode(bwt.data);
     const huffman = buildHuffman(runs);
     const raw = Buffer.concat([Buffer.from([0]), Buffer.from(writeVarUint(block.length)), block]);
     let chosen = raw;
@@ -2486,12 +2592,13 @@ function contextBlocksEncode(input, blockSize = CONTEXT_BLOCK_SIZE, adaptive = f
       if (compressed.length < raw.length) chosen = compressed;
     }
     if (adaptive) {
-      const binary = mtfBinaryEncode(bwt.data);
-      // For large blocks (≥128 KiB), try only mode 4 for speed; for small blocks, try 3/4/5
+      const binary = streams.binary;
       const modes = [3, 4, 5];
       for (const mode of modes) {
         const symbols = mode === 3 ? runs : binary;
-        const data = arithmeticEncode(symbols, mode === 3 ? 8 : 9, mode !== 5);
+        const headerBytes = 1 + writeVarUint(block.length).length + writeVarUint(bwt.primary).length + writeVarUint(symbols.length).length;
+        const data = arithmeticEncode(symbols, mode === 3 ? 8 : 9, mode !== 5, Math.min(chosen.length,budget-total)-headerBytes-1);
+        if (!data) continue;
         const compressed = Buffer.concat([
           Buffer.from([mode]), Buffer.from(writeVarUint(block.length)),
           Buffer.from(writeVarUint(bwt.primary)), Buffer.from(writeVarUint(symbols.length)),
@@ -2500,6 +2607,8 @@ function contextBlocksEncode(input, blockSize = CONTEXT_BLOCK_SIZE, adaptive = f
         if (compressed.length < chosen.length) chosen = compressed;
       }
     }
+    total += chosen.length;
+    if (total >= budget) return null;
     parts.push(chosen);
   }
   return Buffer.concat(parts);
@@ -2908,6 +3017,17 @@ function compressInternal(inputData, allowPdf, allowSegments = true) {
     }
     return 1 + writeVarUint(input.length).length + 4 + params.length + payload.length;
   };
+  const audio = input.length <= 2 * 1024 * 1024 ? wavLayout(input) : null;
+  if (audio) {
+    const coded = pcmRiceEncode(input, audio);
+    const params = Buffer.concat([
+      Buffer.from([audio.channels, audio.width]), Buffer.from(writeVarUint(audio.offset)),
+      Buffer.from(writeVarUint(coded.frames)), Buffer.from(writeVarUint(coded.suffix.length))
+    ]);
+    const payload = Buffer.concat([coded.prefix, coded.suffix, coded.coded]);
+    const total = encodedSize(32, params, payload);
+    if (total < best.total) best = { method: 32, params, payload, total };
+  }
   const considerHuffman = (method, params, payload) => {
     const compact = compactHuffmanParams(method, params);
     if (compact && compact.length < params.length) {
@@ -2933,6 +3053,14 @@ function compressInternal(inputData, allowPdf, allowSegments = true) {
     ]);
     const total = encodedSize(8, Buffer.alloc(0), payload);
     if (total < best.total) best = { method: 8, params: Buffer.alloc(0), payload, total };
+  };
+  const considerTransformedLz = (transformed, id, lzStream) => {
+    if (input.length > 2 * 1024 * 1024) return;
+    const candidate = groupedLzEncode(transformed, lzStream);
+    if (!candidate) return;
+    const params = Buffer.concat([Buffer.from(writeVarUint(id)), candidate.params]);
+    const total = encodedSize(33, params, candidate.payload);
+    if (total < best.total) best = { method: 33, params, payload: candidate.payload, total };
   };
 
   const period = repeatedPeriod(input);
@@ -2976,14 +3104,14 @@ function compressInternal(inputData, allowPdf, allowSegments = true) {
     if (csv) {
       const total = encodedSize(19, csv.params, csv.payload);
       if (total < best.total) best = { method: 19, params: csv.params, payload: csv.payload, total };
-      if (best.method === 19 && best.total <= input.length * 0.75) {
-        return createArchive(best.method, input, best.params, best.payload, checksum);
-      }
     }
     const typedCsv = csvTypedTransform(input);
     if (typedCsv) {
       const total = encodedSize(22, typedCsv.params, typedCsv.payload);
       if (total < best.total) best = { method: 22, params: typedCsv.params, payload: typedCsv.payload, total };
+    }
+    if ([19,22].includes(best.method) && best.total <= input.length * 0.75) {
+      return createArchive(best.method, input, best.params, best.payload, checksum);
     }
   }
   if (input.length >= 4096 && input[0] === 91) {
@@ -3066,6 +3194,7 @@ function compressInternal(inputData, allowPdf, allowSegments = true) {
   if (!transformId && shouldTryDelta(input)) {
     const delta = deltaEncode(input);
     const deltaLz = lzssEncode(delta, searchLimit);
+    considerTransformedLz(delta, 0, deltaLz);
     const deltaHuffman = buildHuffman(deltaLz);
     if (deltaHuffman) {
       const params = huffmanParams(deltaHuffman);
@@ -3076,6 +3205,7 @@ function compressInternal(inputData, allowPdf, allowSegments = true) {
   if (transformId) {
     const transformed = applyTransform(input, transformId);
     const transformedLz = lzssEncode(transformed, searchLimit);
+    considerTransformedLz(transformed, transformId, transformedLz);
     const transformedHuffman = buildHuffman(transformedLz);
     if (transformedHuffman) {
       const params = Buffer.concat([Buffer.from([transformId]), huffmanParams(transformedHuffman)]);
@@ -3136,17 +3266,32 @@ function compressInternal(inputData, allowPdf, allowSegments = true) {
     const smallLzTotal = encodedSize(12, Buffer.alloc(0), smallLz);
     if (smallLzTotal < best.total) best = { method: 12, params: Buffer.alloc(0), payload: smallLz, total: smallLzTotal };
   }
+  let textAnalysis;
+  const analyzeText = () => {
+    if (!textAnalysis) {
+      const matches = textWordMatches(input);
+      textAnalysis = { matches, dictionary: wordDictionary(input, matches) };
+    }
+    return textAnalysis;
+  };
   if (textLike && input.length >= 16 * 1024 && input.length <= 256 * 1024) {
-    const wordPayload = wordDictionaryEncode(input, searchLimit);
+    const wordPayload = wordDictionaryEncode(input, searchLimit, analyzeText());
     if (wordPayload) {
       const wordTotal = encodedSize(14, Buffer.alloc(0), wordPayload);
       if (wordTotal < best.total) best = { method: 14, params: Buffer.alloc(0), payload: wordPayload, total: wordTotal };
     }
   }
   const structuredText = input[0] === 123 || input[0] === 91;
+  if (naturalText && input.length >= 16 * 1024 && input.length <= 2 * 1024 * 1024) {
+    const packed = packedTextEncode(input, analyzeText(), best.total - encodedSize(34,Buffer.alloc(0),Buffer.alloc(0)));
+    if (packed) {
+      const total = encodedSize(34, packed.params, packed.payload);
+      if (total < best.total) best = { method: 34, ...packed, total };
+    }
+  }
   if (textLike && !structuredText && input.length >= 16 * 1024 && input.length <= 2 * 1024 * 1024) {
     const tokenBlockSize = input.length >= 128 * 1024 && input.length <= 512 * 1024 ? 256 * 1024 : 128 * 1024;
-    const tokenPayload = textTokenEncode(input, tokenBlockSize);
+    const tokenPayload = textTokenEncode(input, tokenBlockSize, analyzeText());
     if (tokenPayload) {
       const total = encodedSize(20, Buffer.alloc(0), tokenPayload);
       if (total < best.total) best = { method: 20, params: Buffer.alloc(0), payload: tokenPayload, total };
@@ -3172,9 +3317,11 @@ function compressInternal(inputData, allowPdf, allowSegments = true) {
     const smallBlockKiB = [20,24,28,32,40].find(size => input.length <= size * 1024) || 40;
     const contextBlockSize = naturalText ? 512 * 1024 : input.length < 64 * 1024 ? smallBlockKiB * 1024 : 128 * 1024;
     if (bwtProbeLooksUseful(input, contextBlockSize, true)) {
-      const contextPayload = contextBlocksEncode(input, contextBlockSize, true);
-      const total = encodedSize(13, Buffer.alloc(0), contextPayload);
-      if (total < best.total) best = { method: 13, params: Buffer.alloc(0), payload: contextPayload, total };
+      const contextPayload = contextBlocksEncode(input, contextBlockSize, true, best.total-encodedSize(13,Buffer.alloc(0),Buffer.alloc(0)));
+      if (contextPayload) {
+        const total = encodedSize(13, Buffer.alloc(0), contextPayload);
+        if (total < best.total) best = { method: 13, params: Buffer.alloc(0), payload: contextPayload, total };
+      }
     }
   }
   if (wordTransformId) {
@@ -3187,7 +3334,8 @@ function compressInternal(inputData, allowPdf, allowSegments = true) {
   if (input.length >= 64 && input.length <= 16 * 1024) {
     for (const order of [2, 3]) {
       const params = Buffer.from([order]);
-      const payload = ppmEncode(input, order);
+      const payload = ppmEncode(input, order, best.total - encodedSize(27, params, Buffer.alloc(0)));
+      if (!payload) continue;
       const total = encodedSize(27, params, payload);
       if (total < best.total) best = { method: 27, params, payload, total };
     }
@@ -3203,15 +3351,20 @@ function compressInternal(inputData, allowPdf, allowSegments = true) {
   // Keep earlier candidates: a stronger model is useful only when its entire
   // archive (including parameters) beats the existing winner.
   if (allowSegments && input.length >= 64 && input.length <= 32 * 1024) {
-    const payload = mixedContextEncode(input), params = Buffer.alloc(0);
-    const total = encodedSize(30, params, payload);
-    if (total < best.total) best = { method: 30, params, payload, total };
+    const params = Buffer.alloc(0);
+    const payload = mixedContextEncode(input, best.total - encodedSize(30, params, Buffer.alloc(0)));
+    if (payload) {
+      const total = encodedSize(30, params, payload);
+      if (total < best.total) best = { method: 30, params, payload, total };
+    }
   }
   if (naturalText && input.length > 16 * 1024 && input.length <= 1024 * 1024 && best.total > input.length * 0.12) {
     // Prefixes can favor a different context order than the complete document.
     // Retain both orders here; skip them only after a strong existing result.
     for (const order of [4,5]) {
-      const params = Buffer.from([order]), payload = ppmHighEncode(input, order);
+      const params = Buffer.from([order]);
+      const payload = ppmHighEncode(input, order, best.total - encodedSize(29, params, Buffer.alloc(0)));
+      if (!payload) continue;
       const total = encodedSize(29, params, payload);
       if (total < best.total) best = { method: 29, params, payload, total };
     }
@@ -3552,6 +3705,25 @@ export function decompress(archiveData) {
       restored.copy(output, start);
     }
     if (state.position !== header.payload.length) fail('invalid_archive', 'Лишние данные блочного архива');
+  } else if (header.method === 34) {
+    if (header.originalSize > 2 * 1024 * 1024) fail('invalid_archive', 'Слишком большой словарный текст');
+    output = packedTextDecode(header.payload, header.params, header.originalSize);
+  } else if (header.method === 32) {
+    const state = { position: 2 }, channels = header.params[0], width = header.params[1];
+    if (header.params.length < 5 || channels < 1 || channels > 8 || ![8,16,24,32].includes(width) || header.originalSize > 2 * 1024 * 1024) fail('invalid_archive', 'Некорректные параметры PCM');
+    const offset = readVarUint(header.params, state), frames = readVarUint(header.params, state), suffix = readVarUint(header.params, state);
+    const sampleBytes = frames * channels * width / 8;
+    if (state.position !== header.params.length || !frames || offset + sampleBytes + suffix !== header.originalSize || offset + suffix >= header.payload.length) fail('invalid_archive', 'Некорректная карта PCM');
+    output = Buffer.alloc(header.originalSize);
+    header.payload.copy(output, 0, 0, offset);
+    header.payload.copy(output, offset + sampleBytes, offset, offset + suffix);
+    try { pcmRiceDecode(header.payload.subarray(offset + suffix), output, { channels, width, offset }, frames); }
+    catch { fail('invalid_archive', 'Некорректный поток PCM'); }
+  } else if (header.method === 33) {
+    const state = { position: 0 }, id = readVarUint(header.params, state);
+    if (state.position >= header.params.length || header.originalSize > 2 * 1024 * 1024) fail('invalid_archive', 'Некорректные параметры преобразования LZ');
+    const transformed = groupedLzDecode(header.payload, header.params.subarray(state.position), header.originalSize);
+    output = id === 0 ? deltaDecode(transformed) : reverseTransform(transformed, id);
   } else if (header.method === 25) {
     if (header.params.length < 2) fail('invalid_archive', 'Некорректные параметры PDF ASCII85');
     const state = { position: 0 };
@@ -3593,7 +3765,7 @@ export const formatInfo = {
   version: VERSION,
   headerSize: 5,
   storeHeaderSize: 5,
-  methods: { 0: 'store', 1: 'lzss+huffman', 2: 'huffman', 3: 'delta+lzss+huffman', 4: 'rle', 5: 'repeat', 6: 'transform+lzss+huffman', 7: 'record-context+bwt', 8: 'lz-token+huffman', 9: 'lzss', 10: 'mixed-rle', 11: 'compact-huffman', 12: 'small-lz', 13: 'bwt+mtf+huffman', 14: 'word-dictionary', 15: 'word-delta+bwt', 16: 'pcm16-delta+lzss+huffman', 18: 'pcm16-predictor+bwt', 19: 'csv-columns+bwt', 20: 'text-tokens+bwt', 21: 'json-table+bwt', 22: 'csv-typed-columns+bwt', 23: 'phrase-dictionary+bwt', 24: 'ads-txt+bwt', 25: 'pdf-ascii85+inner', 26: 'grouped-lz+huffman', 27: 'ppm', 28: 'byte-context', 29: 'ppm-high', 30: 'mixed-context', 31: 'segmented' }
+  methods: { 0: 'store', 1: 'lzss+huffman', 2: 'huffman', 3: 'delta+lzss+huffman', 4: 'rle', 5: 'repeat', 6: 'transform+lzss+huffman', 7: 'record-context+bwt', 8: 'lz-token+huffman', 9: 'lzss', 10: 'mixed-rle', 11: 'compact-huffman', 12: 'small-lz', 13: 'bwt+mtf+huffman', 14: 'word-dictionary', 15: 'word-delta+bwt', 16: 'pcm16-delta+lzss+huffman', 18: 'pcm16-predictor+bwt', 19: 'csv-columns+bwt', 20: 'text-tokens+bwt', 21: 'json-table+bwt', 22: 'csv-typed-columns+bwt', 23: 'phrase-dictionary+bwt', 24: 'ads-txt+bwt', 25: 'pdf-ascii85+inner', 26: 'grouped-lz+huffman', 27: 'ppm', 28: 'byte-context', 29: 'ppm-high', 30: 'mixed-context', 31: 'segmented', 32: 'pcm-predictor+rice', 33: 'transform+grouped-lz', 34: 'packed-text+bwt' }
 };
 
-export const _testInternals = { costLzEncode, groupedLzEncode, groupedLzDecode, lzssEncode, lzssDecode, smallLzEncode, smallLzDecode, wordDictionaryEncode, textTokenEncode, phraseDictionaryEncode, adsTxtEncode, csvTypedTransform, bwtEncode, bwtDecode, mtfRunsEncode, mtfRunsDecode, mtfBinaryEncode, mtfBinaryDecode, arithmeticEncode, arithmeticDecode, contextBlocksEncode, contextBlocksDecode, numericTransform, transposeBytes, untransposeBytes, chooseTransposeParameters, buildHuffman, decodeHuffman, lzTokenHuffmanEncode, lzTokenHuffmanDecode, chooseRecordStride, pdfAscii85Transform, pdfAscii85Restore };
+export const _testInternals = { packedTextEncode, csvColumnTransform, mtfStreams, costLzEncode, groupedLzEncode, groupedLzDecode, lzssEncode, lzssDecode, smallLzEncode, smallLzDecode, wordDictionaryEncode, textTokenEncode, phraseDictionaryEncode, adsTxtEncode, csvTypedTransform, bwtEncode, bwtDecode, mtfRunsEncode, mtfRunsDecode, mtfBinaryEncode, mtfBinaryDecode, arithmeticEncode, arithmeticDecode, contextBlocksEncode, contextBlocksDecode, numericTransform, transposeBytes, untransposeBytes, chooseTransposeParameters, buildHuffman, decodeHuffman, lzTokenHuffmanEncode, lzTokenHuffmanDecode, chooseRecordStride, pdfAscii85Transform, pdfAscii85Restore };

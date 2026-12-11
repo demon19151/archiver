@@ -1,6 +1,6 @@
 // Bounded-memory context prediction for arbitrary bytes. Tables learn from the
 // input only; no external dictionary or platform compression is used.
-function process(input, outputSize, decoding) {
+function process(input, outputSize, decoding, budget = Infinity) {
   const tableSize = 1 << 18;
   const counts = new Uint32Array(256 + 65536 + 5 * tableSize);
   const matches = new Int32Array(1 << 18);
@@ -25,6 +25,7 @@ function process(input, outputSize, decoding) {
   const keys = new Uint32Array(5);
   const depths = [2, 3, 4, 6, 1];
   for (let at = 0; at < outputSize; at++) {
+    if (!decoding && result.length >= budget) return null;
     // A rolling hash locates an earlier suffix. Verify bytes before trusting
     // it, then keep following the match without a fixed match-length limit.
     const matchKey = hash & (matches.length - 1);
@@ -114,8 +115,8 @@ function process(input, outputSize, decoding) {
   return Buffer.from(result);
 }
 
-export function mixedContextEncode(input) {
-  return process(input, input.length, false);
+export function mixedContextEncode(input, budget = Infinity) {
+  return process(input, input.length, false, budget);
 }
 
 export function mixedContextDecode(input, outputSize) {

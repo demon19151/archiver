@@ -2,11 +2,13 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
 import { readFile, readdir, stat } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, extname } from 'node:path';
 import { compress, decompress } from '../src/codec.js';
 import { compressionFixtures } from '../fixtures/compression.js';
 
 const ref = process.argv[2] || '8e18ef0';
+const excludeMedia = process.argv.includes('--exclude-media');
+const excludedExtensions = new Set(['.jpg','.jpeg','.png','.gif','.webp','.bmp','.tif','.tiff','.avif','.mp4','.webm','.mov','.avi','.mkv']);
 // Load relative codec modules from the same revision, not the working tree.
 const moduleUrls = new Map();
 function revisionModule(path) {
@@ -27,6 +29,7 @@ async function addInput(path) {
   const info = await stat(path).catch(() => null);
   if (!info) throw new Error(`Input path not found: ${path}`);
   if (!info.isDirectory()) {
+    if (excludeMedia && excludedExtensions.has(extname(path).toLowerCase())) return;
     fixtures.push([path, await readFile(path), 'supplied']);
     return;
   }
@@ -34,10 +37,10 @@ async function addInput(path) {
   for (const entry of entries) {
     const child = join(path, entry.name);
     if (entry.isDirectory()) await addInput(child);
-    else fixtures.push([child, await readFile(child), 'supplied']);
+    else if (!excludeMedia || !excludedExtensions.has(extname(child).toLowerCase())) fixtures.push([child, await readFile(child), 'supplied']);
   }
 }
-for (const path of process.argv.slice(3)) await addInput(path);
+for (const path of process.argv.slice(3).filter(path=>path!=='--exclude-media')) await addInput(path);
 let totalInput = 0;
 let totalBefore = 0;
 let totalAfter = 0;

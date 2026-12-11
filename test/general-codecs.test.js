@@ -178,3 +178,95 @@ test('suffix-group phrase search preserves the previous dictionary and bitstream
     assert.deepEqual(decompress(archive(23,input,Buffer.alloc(0),payload)),input);
   }
 });
+
+test('combined MTF streams preserve both original encodings on runs and all byte values', () => {
+  for (const input of [Buffer.alloc(9000),randomBytes(12000),Buffer.concat([Buffer.from(Array.from({length:256},(_,i)=>i)),Buffer.alloc(2000,255)])]) {
+    const streams = codec.mtfStreams(input);
+    assert.deepEqual(streams.runs,codec.mtfRunsEncode(input));
+    assert.deepEqual(streams.binary,codec.mtfBinaryEncode(input));
+  }
+});
+
+test('packed text restores Unicode, literal markers and rejects invalid dictionaries', () => {
+  const input = Buffer.from('café Москва orange orange orange yellow yellow yellow 📦\r\n'.repeat(400));
+  const candidate = codec.packedTextEncode(input);
+  const bytes = archive(34,input,candidate.params,candidate.payload);
+  assert.deepEqual(decompress(bytes),input);
+  assert.throws(() => decompress(bytes.subarray(0,-1)),ArchiveError);
+  assert.throws(() => decompress(Buffer.concat([bytes,Buffer.from([0])])),ArchiveError);
+  for (const raw of [Buffer.from([0]),Buffer.from([1,3,97,98,99,255,192]),Buffer.from([1,3,97,98,99,255]),Buffer.from([1,3,97,98,99,255,255])]) {
+    assert.throws(() => decompress(archive(34,input,varint(raw.length),codec.contextBlocksEncode(raw,524288,true))),ArchiveError);
+  }
+});
+
+test('CSV candidates preserve line endings, NULs, large integers and negative zero', () => {
+  for (const endings of ['\n','\r\n','mixed']) {
+    const rows = ['number,label', ...Array.from({length:80},(_,i)=>`${['-0','9007199254740991','-9007199254740991','00001'][i%4]},item-${i%3}`)];
+    const input = Buffer.from(rows.map((row,i)=>row+(endings==='mixed'?(i&1?'\n':'\r\n'):endings)).join(''));
+    for (const [method,fn] of [[19,codec.csvColumnTransform],[22,codec.csvTypedTransform]]) {
+      const candidate = fn(input);
+      if (endings==='mixed') assert.equal(candidate,null);
+      else assert.deepEqual(decompress(archive(method,input,candidate.params,candidate.payload)),input);
+    }
+    assert.deepEqual(decompress(compress(input)),input);
+  }
+  const input = Buffer.from('a,b\nhello\0there,42\nworld,43\nhello,44\n');
+  assert.equal(codec.csvColumnTransform(input),null);
+  const typed = codec.csvTypedTransform(input);
+  assert.deepEqual(decompress(archive(22,input,typed.params,typed.payload)),input);
+});
+
+test('PPM and mixed model budgets only reject streams that cannot win', () => {
+  const input = randomBytes(4096,0x6123abcd);
+  for (const encode of [x=>ppmEncode(x,3),x=>ppmHighEncode(x,5),mixedContextEncode]) {
+    const data = encode(input);
+    assert.ok(data.length>100);
+  }
+  for (const encode of [(x,b)=>ppmEncode(x,3,b),(x,b)=>ppmHighEncode(x,5,b),mixedContextEncode]) {
+    const full = encode(input,Infinity);
+    assert.equal(encode(input,100),null);
+    assert.deepEqual(encode(input,full.length+1),full);
+  }
+});
+
+test('array-based PPM keeps the historical arithmetic bitstreams', () => {
+  const input = generalityFixtures()[1][1].subarray(0,20000);
+  const expected = ['c57a3bfdea2a489de6108e0bef89618c1a6cb2f0fee84838842877528fc0acff','e3e82726b3b730fc5c3ac3984875d3fd0f9a27369f7de0997001076e7c89080b','1a320bff9c5ef384b7287030e63afa212b35472acded29692be682a48d466ed3','2df58246a95c3dd75ed6376cf4c2e28c7bf14a673642764a9c9e0a188ec8d8f8'];
+  for (let order=2;order<=5;order++) {
+    const bytes = order<4?ppmEncode(input,order):ppmHighEncode(input,order);
+    assert.equal(createHash('sha256').update(bytes).digest('hex'),expected[order-2]);
+  }
+});
+
+test('JSON tables preserve escaped surrogates and distinct keys containing NUL', () => {
+  const rows = [
+    Array.from({length:400},(_,id)=>({id,text:'\ud800'})),
+    Array.from({length:400},(_,id)=>({'\ud800':id,text:'value'})),
+    Array.from({length:400},(_,id)=>id&1?{'a':id,'b\0c':'x'}:{'a\0b':id,'c':'x'})
+  ];
+  for (const value of rows) {
+    const input = Buffer.from(JSON.stringify(value));
+    assert.deepEqual(decompress(compress(input)),input);
+  }
+});
+
+test('BWT budget stops losing multi-block candidates and keeps winning bytes', () => {
+  const input = Buffer.concat([randomBytes(18000),Buffer.alloc(20000,17),randomBytes(12000,7123)]);
+  const full = codec.contextBlocksEncode(input,16384,true);
+  assert.equal(codec.contextBlocksEncode(input,16384,true,100),null);
+  assert.deepEqual(codec.contextBlocksEncode(input,16384,true,full.length+1),full);
+});
+
+test('transformed grouped LZ validates filters, residuals and trailing bytes', () => {
+  const input = Buffer.from(Array.from({length:10007},(_,i)=>(i*13+(i>>>7))&255));
+  for (const id of [0,1]) {
+    const stride = id===0?1:2, transformed = Buffer.from(input);
+    for (let at=stride;at<input.length;at++) transformed[at] = (input[at]-input[at-stride])&255;
+    const coded = codec.groupedLzEncode(transformed,codec.lzssEncode(transformed,32));
+    const bytes = archive(33,input,Buffer.concat([varint(id),coded.params]),coded.payload);
+    assert.deepEqual(decompress(bytes),input);
+    assert.throws(()=>decompress(bytes.subarray(0,-1)),ArchiveError);
+    assert.throws(()=>decompress(Buffer.concat([bytes,Buffer.from([0])])),ArchiveError);
+    assert.throws(()=>decompress(archive(33,input,Buffer.concat([varint(255),coded.params]),coded.payload)),ArchiveError);
+  }
+});
