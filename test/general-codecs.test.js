@@ -149,3 +149,32 @@ test('segmented archives restore mixed regions and reject recursive or trailing 
     assert.deepEqual(decompress(archive(31,extended,Buffer.alloc(0),Buffer.concat([...parts,varint(tail.length),tail]))),extended);
   }
 });
+
+test('ads-style records preserve noncanonical spacing, CRLF and trailing whitespace', () => {
+  const rows = Array.from({ length: 14 }, (_, n) => `exchange-${n % 3}.example, publisher-${n}, DIRECT, account-${n % 4}`);
+  for (const text of [rows.join('\n')+'\n', rows.join('\r\n')+'\r\n', rows.map(x=>x.replaceAll(', ', ',')).join('\n'), rows.map(x=>x+'  ').join('\n')]) {
+    const input = Buffer.from(text);
+    assert.deepEqual(decompress(compress(input)),input);
+    const encoded = codec.adsTxtEncode(input);
+    if (text.includes('\r') || text.includes('  ') || !text.includes(', ')) assert.equal(encoded,null);
+  }
+});
+
+test('context candidate byte budget stops losing encodes without changing successful streams', () => {
+  const input = randomBytes(3000,0x987123ab);
+  const data = contextEncode(input,2,128);
+  assert.equal(contextEncode(input,2,128,8),null);
+  assert.deepEqual(contextEncode(input,2,128,data.length+1),data);
+});
+
+test('suffix-group phrase search preserves the previous dictionary and bitstream', () => {
+  const cases = [
+    [generalityFixtures().find(([name])=>name==='short-prose')[1], '02d622517a6176165686f93b4ccd6de5e39a078ab4f05dd45c7d4e1961252f7c'],
+    [Buffer.from('abcabcabc abcabcabc abcx '.repeat(20)), '6a1050253b6c3a354a6ea44a1e44c68bbab78002981fb3909bb19702bc275f8e']
+  ];
+  for (const [input,expected] of cases) {
+    const payload = codec.phraseDictionaryEncode(input);
+    assert.equal(createHash('sha256').update(payload).digest('hex'),expected);
+    assert.deepEqual(decompress(archive(23,input,Buffer.alloc(0),payload)),input);
+  }
+});

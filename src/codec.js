@@ -194,59 +194,10 @@ function lzssDecode(stream, outputSize) {
 function buildHuffman(input) {
   const frequencies = new Uint32Array(256);
   for (const byte of input) frequencies[byte]++;
-  const symbols = [];
-  for (let symbol = 0; symbol < 256; symbol++) {
-    if (frequencies[symbol]) symbols.push({ frequency: frequencies[symbol], symbol, left: -1, right: -1 });
-  }
-  if (symbols.length === 0) return { lengths: new Uint8Array(256), data: Buffer.alloc(0), decodedSize: 0 };
-
-  const nodes = symbols.slice();
-  const queue = nodes.map((_, index) => index);
-  while (queue.length > 1) {
-    queue.sort((a, b) => nodes[a].frequency - nodes[b].frequency || a - b);
-    const left = queue.shift();
-    const right = queue.shift();
-    nodes.push({ frequency: nodes[left].frequency + nodes[right].frequency, symbol: -1, left, right });
-    queue.push(nodes.length - 1);
-  }
-  const root = queue[0];
-  const lengths = new Uint8Array(256);
-  const walk = (node, depth) => {
-    const current = nodes[node];
-    if (current.symbol >= 0) {
-      lengths[current.symbol] = depth || 1;
-    } else {
-      walk(current.left, depth + 1);
-      walk(current.right, depth + 1);
-    }
-  };
-  walk(root, 0);
-
-  let maxLength = 0;
-  const counts = new Uint32Array(32);
-  for (const length of lengths) {
-    if (length > 31) return null;
-    if (length) {
-      counts[length]++;
-      maxLength = Math.max(maxLength, length);
-    }
-  }
-
-  // Canonical code assignment. A pathological frequency distribution can
-  // create codes longer than the compact implementation supports; storing is
-  // safer than spending unbounded time or emitting an invalid archive.
-  const nextCode = new Uint32Array(32);
-  let code = 0;
-  for (let length = 1; length <= maxLength; length++) {
-    code = (code + counts[length - 1]) * 2;
-    if (code + counts[length] > 2 ** length) return null;
-    nextCode[length] = code;
-  }
-  const codes = new Uint32Array(256);
-  for (let symbol = 0; symbol < 256; symbol++) {
-    const length = lengths[symbol];
-    if (length) codes[symbol] = nextCode[length]++;
-  }
+  if (!input.length) return { lengths: new Uint8Array(256), data: Buffer.alloc(0), decodedSize: 0 };
+  const table = huffmanCodesFromFrequencies(frequencies);
+  if (!table) return null;
+  const { lengths, codes } = table;
 
   let totalBits = 0;
   for (let symbol = 0; symbol < 256; symbol++) totalBits += frequencies[symbol] * lengths[symbol];
@@ -431,19 +382,44 @@ function wordDelta(input, stride, order, inverse = false) {
 function huffmanCodesFromFrequencies(frequencies) {
   const nodes = [];
   const queue = [];
+  const less = (a, b) => nodes[a].frequency < nodes[b].frequency ||
+    (nodes[a].frequency === nodes[b].frequency && a < b);
+  const push = index => {
+    let at = queue.length;
+    queue.push(index);
+    while (at) {
+      const parent = (at - 1) >>> 1;
+      if (!less(index, queue[parent])) break;
+      queue[at] = queue[parent]; at = parent;
+    }
+    queue[at] = index;
+  };
+  const pop = () => {
+    const root = queue[0], last = queue.pop();
+    if (queue.length) {
+      let at = 0;
+      while (at * 2 + 1 < queue.length) {
+        let child = at * 2 + 1;
+        if (child + 1 < queue.length && less(queue[child + 1], queue[child])) child++;
+        if (!less(queue[child], last)) break;
+        queue[at] = queue[child]; at = child;
+      }
+      queue[at] = last;
+    }
+    return root;
+  };
   for (let symbol = 0; symbol < frequencies.length; symbol++) {
     if (frequencies[symbol]) {
-      queue.push(nodes.length);
       nodes.push({ frequency: frequencies[symbol], symbol, left: -1, right: -1 });
+      push(nodes.length - 1);
     }
   }
   if (!queue.length) return null;
   while (queue.length > 1) {
-    queue.sort((a, b) => nodes[a].frequency - nodes[b].frequency || a - b);
-    const left = queue.shift();
-    const right = queue.shift();
-    queue.push(nodes.length);
+    const left = pop();
+    const right = pop();
     nodes.push({ frequency: nodes[left].frequency + nodes[right].frequency, symbol: -1, left, right });
+    push(nodes.length - 1);
   }
 
   const lengths = new Uint8Array(frequencies.length);
@@ -1648,15 +1624,35 @@ function phraseDictionaryEncode(input) {
   if (input.length < 128 || input.length > 256 * 1024) return null;
   const counts = new Map();
   const maxLength = Math.min(40, input.length);
-  for (let position = 0; position < input.length; position++) {
-    for (let length = 3; length <= maxLength && position + length <= input.length; length++) {
-      const phrase = input.subarray(position, position + length);
-      const key = phrase.toString('base64');
-      const entry = counts.get(key);
-      if (entry) entry.count++;
-      else counts.set(key, { phrase, count: 1 });
+  // Sort bounded suffixes once. Only repeated groups can enter the dictionary;
+  // the former all-substrings Map allocated up to 38 strings per input byte.
+  const suffixes = Array.from({ length: input.length - 2 }, (_, at) => at);
+  suffixes.sort((a, b) => {
+    const limit = Math.min(maxLength, input.length - Math.max(a, b));
+    for (let offset = 0; offset < limit; offset++) {
+      if (input[a + offset] !== input[b + offset]) return input[a + offset] - input[b + offset];
+    }
+    return Math.min(maxLength, input.length - a) - Math.min(maxLength, input.length - b) || a - b;
+  });
+  const common = new Uint8Array(suffixes.length);
+  for (let i = 1; i < suffixes.length; i++) {
+    const a = suffixes[i - 1], b = suffixes[i];
+    const limit = Math.min(maxLength, input.length - Math.max(a, b));
+    while (common[i] < limit && input[a + common[i]] === input[b + common[i]]) common[i]++;
+  }
+  const repeated = [];
+  for (let length = 3; length <= maxLength; length++) {
+    for (let first = 0; first < suffixes.length;) {
+      let end = first + 1, position = suffixes[first];
+      while (end < suffixes.length && common[end] >= length) { position = Math.min(position, suffixes[end]); end++; }
+      const count = end - first;
+      if (count >= 3) repeated.push({ phrase: input.subarray(position, position + length), count, position });
+      first = end;
     }
   }
+  // Preserve the old insertion order for ties, hence the same on-wire output.
+  repeated.sort((a, b) => a.position - b.position || a.phrase.length - b.phrase.length);
+  for (const entry of repeated) counts.set(entry.phrase.toString('base64'), entry);
   const dictionary = [...counts.values()]
     .map(({ phrase, count }) => ({
       phrase,
@@ -1894,6 +1890,9 @@ function adsTxtEncode(input) {
     }
     const fields = line.split(',').map(field => field.trim());
     if (fields.length < 3 || fields.length > 4 || !/^[^,\s]+\.[^,\s]+$/.test(fields[0]) || !/^(DIRECT|RESELLER)$/.test(fields[2])) return null;
+    // The decoder emits exactly comma-space separators. Noncanonical spacing,
+    // CRLF and trailing spaces must use a general lossless method instead.
+    if (fields.join(', ') !== line) return null;
     const encoded = [Buffer.from([2]), Buffer.from(writeVarUint(fields.length))];
     for (const field of fields) {
       const bytes = Buffer.from(field);
@@ -3194,26 +3193,30 @@ function compressInternal(inputData, allowPdf, allowSegments = true) {
     }
     for (const [smoothing, limit] of [[1,128], [2,128], [4,128], [2,12], [4,16]]) {
       const params = Buffer.from([smoothing, limit]);
-      const payload = contextEncode(input, smoothing, limit);
+      const budget = best.total - encodedSize(28, params, Buffer.alloc(0));
+      const payload = contextEncode(input, smoothing, limit, budget);
+      if (!payload) continue;
       const total = encodedSize(28, params, payload);
       if (total < best.total) best = { method: 28, params, payload, total };
     }
   }
   // Keep earlier candidates: a stronger model is useful only when its entire
   // archive (including parameters) beats the existing winner.
-  if (input.length >= 64 && input.length <= 32 * 1024) {
+  if (allowSegments && input.length >= 64 && input.length <= 32 * 1024) {
     const payload = mixedContextEncode(input), params = Buffer.alloc(0);
     const total = encodedSize(30, params, payload);
     if (total < best.total) best = { method: 30, params, payload, total };
   }
-  if (naturalText && input.length > 16 * 1024 && input.length <= 1024 * 1024 && best.total > input.length * 0.02) {
+  if (naturalText && input.length > 16 * 1024 && input.length <= 1024 * 1024 && best.total > input.length * 0.12) {
+    // Prefixes can favor a different context order than the complete document.
+    // Retain both orders here; skip them only after a strong existing result.
     for (const order of [4,5]) {
       const params = Buffer.from([order]), payload = ppmHighEncode(input, order);
       const total = encodedSize(29, params, payload);
       if (total < best.total) best = { method: 29, params, payload, total };
     }
   }
-  if (input.length >= 4096 && input.length <= 1024 * 1024 && [0,8,9,26].includes(best.method)) {
+  if (allowSegments && input.length >= 4096 && input.length <= 1024 * 1024 && [0,8,9,26].includes(best.method)) {
     for (const wide of input.length > WINDOW_SIZE ? [false,true] : [false]) {
       const seed = lzssEncode(input, 24, wide ? TOKEN_WINDOW_SIZE : WINDOW_SIZE);
       const parsed = costLzEncode(input, seed, wide);
