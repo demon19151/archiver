@@ -103,6 +103,34 @@ function lzssEncode(input, searchLimit = 48, windowSize = WINDOW_SIZE) {
       }
 
       const minimumMatch = wideDistance ? writeVarUint(bestDistance).length + 2 : 3;
+      if (bestLength >= minimumMatch && position + 1 < n) {
+        // Lazy matching: check if position+1 yields a longer match.
+        const hNext = hash3(input, position + 1);
+        let candidateNext = head[hNext];
+        let examinedNext = 0;
+        const limitNext = Math.min(MAX_MATCH, n - position - 1);
+        let nextBestLength = 0;
+        while (candidateNext >= 0 && position + 1 - candidateNext <= windowSize && examinedNext < Math.min(searchLimit, 32)) {
+          const maxNext = Math.min(limitNext, n - candidateNext);
+          let lenNext = 0;
+          while (lenNext < maxNext && input[candidateNext + lenNext] === input[position + 1 + lenNext]) lenNext++;
+          if (lenNext >= 3 && lenNext > nextBestLength) {
+            nextBestLength = lenNext;
+            if (lenNext === limitNext) break;
+          }
+          const olderNext = previous[candidateNext & (windowSize - 1)];
+          if (olderNext >= candidateNext) break;
+          candidateNext = olderNext;
+          examinedNext++;
+        }
+        if (nextBestLength > bestLength + 1) {
+          flags |= 1 << bit;
+          result[resultLength++] = input[position];
+          insert(position);
+          position++;
+          continue;
+        }
+      }
       if (bestLength >= minimumMatch) {
         const encodedDistance = bestDistance - 1;
         if (wideDistance) {
@@ -567,10 +595,56 @@ function lzTokenHuffmanEncode(input, lzStream, wideDistance = false) {
     params[position++] = symbol;
     params[position++] = distanceCodes.lengths[symbol];
   }
+
+  // For small files the dynamic Huffman table can exceed the compression gain.
+  // Offer a static variant: fixed-length codes, no params table.
+  if (params.length > 64) {
+    let staticBits = extraBits;
+    for (let symbol = 0; symbol < tokenFrequencies.length; symbol++) {
+      staticBits += tokenFrequencies[symbol] * 9;
+    }
+    for (let symbol = 0; symbol < distanceFrequencies.length; symbol++) {
+      if (distanceFrequencies[symbol]) staticBits += distanceFrequencies[symbol] * 5;
+    }
+    const staticPayloadSize = Math.ceil(staticBits / 8);
+    if (staticPayloadSize < params.length + bitstream.length) {
+      const staticStream = Buffer.alloc(staticPayloadSize);
+      let staticBitPos = 0;
+      const writeStaticBits = (value, count) => {
+        while (count) {
+          const offset = staticBitPos & 7;
+          const take = Math.min(8 - offset, count);
+          const shift = count - take;
+          const part = Math.floor(value / (2 ** shift)) % (2 ** take);
+          staticStream[staticBitPos >>> 3] |= part << (8 - offset - take);
+          staticBitPos += take;
+          count -= take;
+        }
+      };
+      const encodeStatic = (symbol, distance) => {
+        writeStaticBits(symbol, 9);
+        if (distance) {
+          const slot = 31 - Math.clz32(distance);
+          writeStaticBits(slot, 5);
+          if (slot) writeStaticBits(distance - 2 ** slot, slot);
+        }
+      };
+      if (walkLzssTokens(input, lzStream, encodeStatic, wideDistance)) {
+        const staticParams = Buffer.from([0xff, 0xff]);
+        return { params: staticParams, payload: staticStream, static: true };
+      }
+    }
+  }
+
   return { params, payload: bitstream };
 }
 
 function readLzTokenHuffmanParams(params) {
+  if (params.length === 2 && params[0] === 0xff && params[1] === 0xff) {
+    const tokenLengths = new Uint8Array(512).fill(9);
+    const distanceLengths = new Uint8Array(MAX_DISTANCE_SLOT + 1).fill(5);
+    return { tokenTable: canonicalDecodeTable(tokenLengths), distanceTable: canonicalDecodeTable(distanceLengths) };
+  }
   if (params.length < 3) fail('invalid_archive', 'Обрезаны параметры токенного LZ');
   const tokenCount = params.readUInt16LE(0);
   if (!tokenCount || tokenCount > 512 || params.length < 3 + tokenCount * 3) fail('invalid_archive', 'Некорректная таблица токенов LZ');
@@ -1344,6 +1418,190 @@ function textTokenEncode(input, blockSize = 128 * 1024) {
   for (const word of dictionary) header.push(Buffer.from(writeVarUint(word.length)), word);
   header.push(Buffer.from(writeVarUint(tokenStream.length)), Buffer.from(writeVarUint(coded.length)), coded);
   return Buffer.concat(header);
+}
+
+function phraseDictionaryEncode(input) {
+  if (input.length < 128 || input.length > 256 * 1024) return null;
+  const counts = new Map();
+  const maxLength = Math.min(40, input.length);
+  for (let position = 0; position < input.length; position++) {
+    for (let length = 3; length <= maxLength && position + length <= input.length; length++) {
+      const phrase = input.subarray(position, position + length);
+      const key = phrase.toString('base64');
+      const entry = counts.get(key);
+      if (entry) entry.count++;
+      else counts.set(key, { phrase, count: 1 });
+    }
+  }
+  const dictionary = [...counts.values()]
+    .map(({ phrase, count }) => ({
+      phrase,
+      count,
+      gain: (phrase.length - 1) * count - phrase.length - writeVarUint(phrase.length).length - 2
+    }))
+    .filter(entry => entry.count >= 3 && entry.gain > 0)
+    .sort((a, b) => b.gain - a.gain || b.phrase.length - a.phrase.length)
+    .slice(0, 64)
+    .map(entry => entry.phrase);
+  if (!dictionary.length) return null;
+
+  const byFirstByte = Array.from({ length: 256 }, () => []);
+  dictionary.forEach((phrase, index) => byFirstByte[phrase[0]].push({ phrase, index }));
+  for (const candidates of byFirstByte) {
+    candidates.sort((a, b) => b.phrase.length - a.phrase.length || a.index - b.index);
+  }
+
+  const tokens = [];
+  let position = 0;
+  while (position < input.length) {
+    let match = null;
+    for (const candidate of byFirstByte[input[position]]) {
+      if (candidate.phrase.length <= input.length - position && input.subarray(position, position + candidate.phrase.length).equals(candidate.phrase)) {
+        match = candidate;
+        break;
+      }
+    }
+    if (!match) {
+      if (input[position] === 0) tokens.push(Buffer.from([0, 255]));
+      else tokens.push(input.subarray(position, position + 1));
+      position++;
+      continue;
+    }
+    tokens.push(Buffer.from([0, match.index]));
+    position += match.phrase.length;
+  }
+  const tokenStream = Buffer.concat(tokens);
+  const coded = contextBlocksEncode(tokenStream, 128 * 1024, true);
+  const header = [Buffer.from(writeVarUint(dictionary.length))];
+  for (const phrase of dictionary) header.push(Buffer.from(writeVarUint(phrase.length)), phrase);
+  header.push(Buffer.from(writeVarUint(tokenStream.length)), Buffer.from(writeVarUint(coded.length)), coded);
+  return Buffer.concat(header);
+}
+
+function phraseDictionaryDecode(payload, outputSize) {
+  const state = { position: 0 };
+  const count = readVarUint(payload, state);
+  if (!count || count > 64) fail('invalid_archive', 'Некорректный размер словаря фраз');
+  const dictionary = [];
+  for (let index = 0; index < count; index++) {
+    const length = readVarUint(payload, state);
+    if (length < 3 || length > payload.length - state.position) fail('invalid_archive', 'Обрезана запись словаря фраз');
+    dictionary.push(payload.subarray(state.position, state.position + length));
+    state.position += length;
+  }
+  const tokenLength = readVarUint(payload, state);
+  const codedLength = readVarUint(payload, state);
+  if (tokenLength > 2 * outputSize + 1024) fail('invalid_archive', 'Слишком большой поток фраз');
+  if (codedLength !== payload.length - state.position) fail('invalid_archive', 'Некорректный размер сжатого потока фраз');
+  const tokens = contextBlocksDecode(payload.subarray(state.position), tokenLength);
+  const outputParts = [];
+  let position = 0;
+  while (position < tokens.length) {
+    const byte = tokens[position++];
+    if (byte !== 0) {
+      outputParts.push(tokens.subarray(position - 1, position));
+    } else {
+      if (position >= tokens.length) fail('invalid_archive', 'Обрезан маркер словаря фраз');
+      const index = tokens[position++];
+      if (index === 255) {
+        outputParts.push(Buffer.from([0]));
+        continue;
+      }
+      const phrase = dictionary[index];
+      if (!phrase) fail('invalid_archive', 'Некорректная ссылка словаря фраз');
+      outputParts.push(phrase);
+    }
+  }
+  const output = Buffer.concat(outputParts);
+  if (output.length !== outputSize) fail('invalid_archive', 'Размер фразового текста не совпадает');
+  return output;
+}
+
+function adsTxtEncode(input) {
+  const text = input.toString('utf8');
+  if (text.includes('\ufffd')) return null;
+  const trailingNewline = text.endsWith('\n');
+  const lines = text.split('\n');
+  if (trailingNewline) lines.pop();
+  if (lines.length < 8) return null;
+  const records = [];
+  let adCount = 0;
+  for (const line of lines) {
+    if (!line) {
+      records.push(Buffer.from([0]));
+      continue;
+    }
+    if (line.startsWith('#')) {
+      const bytes = Buffer.from(line);
+      records.push(Buffer.concat([Buffer.from([1]), Buffer.from(writeVarUint(bytes.length)), bytes]));
+      continue;
+    }
+    if (/^[A-Z][A-Z0-9_]*=/.test(line)) {
+      const bytes = Buffer.from(line);
+      records.push(Buffer.concat([Buffer.from([3]), Buffer.from(writeVarUint(bytes.length)), bytes]));
+      continue;
+    }
+    const fields = line.split(',').map(field => field.trim());
+    if (fields.length < 3 || fields.length > 4 || !/^[^,\s]+\.[^,\s]+$/.test(fields[0]) || !/^(DIRECT|RESELLER)$/.test(fields[2])) return null;
+    const encoded = [Buffer.from([2]), Buffer.from(writeVarUint(fields.length))];
+    for (const field of fields) {
+      const bytes = Buffer.from(field);
+      encoded.push(Buffer.from(writeVarUint(bytes.length)), bytes);
+    }
+    records.push(Buffer.concat(encoded));
+    adCount++;
+  }
+  if (adCount < 4) return null;
+  const raw = Buffer.concat([Buffer.from(writeVarUint(lines.length)), Buffer.from([trailingNewline ? 1 : 0]), ...records]);
+  const coded = contextBlocksEncode(raw, 128 * 1024, true);
+  return Buffer.concat([Buffer.from(writeVarUint(raw.length)), Buffer.from(writeVarUint(coded.length)), coded]);
+}
+
+function adsTxtDecode(payload, outputSize) {
+  const state = { position: 0 };
+  const rawLength = readVarUint(payload, state);
+  const codedLength = readVarUint(payload, state);
+  if (codedLength !== payload.length - state.position) fail('invalid_archive', 'Некорректный размер ads.txt потока');
+  const raw = contextBlocksDecode(payload.subarray(state.position), rawLength);
+  const cursor = { position: 0 };
+  const lineCount = readVarUint(raw, cursor);
+  const trailingNewline = raw[cursor.position++];
+  if (!lineCount || trailingNewline > 1) fail('invalid_archive', 'Некорректный заголовок ads.txt');
+  const lines = [];
+  for (let lineIndex = 0; lineIndex < lineCount; lineIndex++) {
+    if (cursor.position >= raw.length) fail('invalid_archive', 'Обрезан ads.txt поток');
+    const type = raw[cursor.position++];
+    if (type === 0) {
+      lines.push('');
+    } else if (type === 1) {
+      const length = readVarUint(raw, cursor);
+      if (length > raw.length - cursor.position) fail('invalid_archive', 'Обрезан комментарий ads.txt');
+      lines.push(raw.toString('utf8', cursor.position, cursor.position + length));
+      cursor.position += length;
+    } else if (type === 2) {
+      const count = readVarUint(raw, cursor);
+      if (count < 3 || count > 4) fail('invalid_archive', 'Некорректное число полей ads.txt');
+      const fields = [];
+      for (let fieldIndex = 0; fieldIndex < count; fieldIndex++) {
+        const length = readVarUint(raw, cursor);
+        if (length > raw.length - cursor.position) fail('invalid_archive', 'Обрезано поле ads.txt');
+        fields.push(raw.toString('utf8', cursor.position, cursor.position + length));
+        cursor.position += length;
+      }
+      lines.push(fields.join(', '));
+    } else if (type === 3) {
+      const length = readVarUint(raw, cursor);
+      if (length > raw.length - cursor.position) fail('invalid_archive', 'Обрезана директива ads.txt');
+      lines.push(raw.toString('utf8', cursor.position, cursor.position + length));
+      cursor.position += length;
+    } else {
+      fail('invalid_archive', 'Неизвестный тип строки ads.txt');
+    }
+  }
+  if (cursor.position !== raw.length) fail('invalid_archive', 'Лишние данные ads.txt');
+  const output = Buffer.from(lines.join('\n') + (trailingNewline ? '\n' : ''));
+  if (output.length !== outputSize) fail('invalid_archive', 'Размер ads.txt не совпадает');
+  return output;
 }
 
 function textTokenDecode(payload, outputSize) {
@@ -2127,7 +2385,7 @@ function looksLikeAsciiText(input) {
     if ((byte >= 32 && byte <= 126) || byte === 9 || byte === 10 || byte === 13) printable++;
     if ((byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)) letters++;
   }
-  return printable / sample.length >= 0.96 && letters / sample.length >= 0.12;
+  return printable / sample.length >= 0.96 && letters / sample.length >= 0.03;
 }
 
 function looksLikeText(input) {
@@ -2366,7 +2624,7 @@ export function compress(inputData) {
   // CPU while bringing only marginal compression gains.
   const textLike = looksLikeAsciiText(input);
   const naturalText = textLike || looksLikeText(input);
-  const searchLimit = input.length < 16 * 1024 ? 24 : input.length < 128 * 1024 ? 12 : input.length < 1024 * 1024 ? 6 : 3;
+  const searchLimit = input.length < 4 * 1024 ? 128 : input.length < 16 * 1024 ? 64 : input.length < 128 * 1024 ? 12 : input.length < 1024 * 1024 ? 6 : 3;
 
   // Try 16-bit PCM delta for audio files
   if (looksLikePCM(input)) {
@@ -2441,7 +2699,7 @@ export function compress(inputData) {
   // the remaining full-file candidates are unlikely to repay their CPU cost.
   // Keep a margin for record-aware data, where the dedicated path can still
   // be substantially better than generic LZ.
-  const strongEarlyWinner = best.total <= input.length * 0.75;
+  const strongEarlyWinner = best.total <= input.length * 0.5;
   if (hasLongRuns(input)) {
     const headerSize = encodedSize(10, Buffer.alloc(0), Buffer.alloc(0));
     const mixed = mixedRleEncode(input, best.total - headerSize);
@@ -2512,12 +2770,24 @@ export function compress(inputData) {
       if (total < best.total) best = { method: 20, params: Buffer.alloc(0), payload: tokenPayload, total };
     }
   }
+  if (textLike && input.length >= 128 && input.length < 16 * 1024) {
+    const phrasePayload = phraseDictionaryEncode(input);
+    if (phrasePayload) {
+      const total = encodedSize(23, Buffer.alloc(0), phrasePayload);
+      if (total < best.total) best = { method: 23, params: Buffer.alloc(0), payload: phrasePayload, total };
+    }
+    const adsPayload = adsTxtEncode(input);
+    if (adsPayload) {
+      const total = encodedSize(24, Buffer.alloc(0), adsPayload);
+      if (total < best.total) best = { method: 24, params: Buffer.alloc(0), payload: adsPayload, total };
+    }
+  }
   // A separate context-sorting candidate helps diverse prose and structured
   // binary that don't have long exact LZ matches. Keep all previous winners.
-  if ((!strongEarlyWinner || naturalText) && input.length >= 64 && input.length <= 2 * 1024 * 1024) {
+  if (input.length >= 64 && input.length <= 2 * 1024 * 1024) {
     // Larger blocks retain more long-range context in prose and structured
     // text. Binary data keeps the smaller block size for local adaptation.
-    const contextBlockSize = naturalText ? 512 * 1024 : 128 * 1024;
+    const contextBlockSize = naturalText ? 512 * 1024 : input.length < 64 * 1024 ? Math.min(40 * 1024, Math.max(20 * 1024, input.length)) : 128 * 1024;
     if (bwtProbeLooksUseful(input, contextBlockSize, true)) {
       const contextPayload = contextBlocksEncode(input, contextBlockSize, true);
       const total = encodedSize(13, Buffer.alloc(0), contextPayload);
@@ -2796,6 +3066,10 @@ export function decompress(archiveData) {
     output = jsonTableDecode(header.payload, header.originalSize);
   } else if (header.method === 22) {
     output = csvTypedInverse(header.payload, header.originalSize, header.params);
+  } else if (header.method === 23) {
+    output = phraseDictionaryDecode(header.payload, header.originalSize);
+  } else if (header.method === 24) {
+    output = adsTxtDecode(header.payload, header.originalSize);
   } else if (header.method === 2) {
     const huffman = parseHuffman(header);
     if (huffman.decodedSize !== header.originalSize) fail('invalid_archive', 'Размер Хаффмана не совпадает с исходным');
@@ -2824,7 +3098,7 @@ export const formatInfo = {
   version: VERSION,
   headerSize: 5,
   storeHeaderSize: 5,
-  methods: { 0: 'store', 1: 'lzss+huffman', 2: 'huffman', 3: 'delta+lzss+huffman', 4: 'rle', 5: 'repeat', 6: 'transform+lzss+huffman', 7: 'record-context+bwt', 8: 'lz-token+huffman', 9: 'lzss', 10: 'mixed-rle', 11: 'compact-huffman', 12: 'small-lz', 13: 'bwt+mtf+huffman', 14: 'word-dictionary', 15: 'word-delta+bwt', 16: 'pcm16-delta+lzss+huffman', 18: 'pcm16-predictor+bwt', 19: 'csv-columns+bwt', 20: 'text-tokens+bwt', 21: 'json-table+bwt', 22: 'csv-typed-columns+bwt' }
+  methods: { 0: 'store', 1: 'lzss+huffman', 2: 'huffman', 3: 'delta+lzss+huffman', 4: 'rle', 5: 'repeat', 6: 'transform+lzss+huffman', 7: 'record-context+bwt', 8: 'lz-token+huffman', 9: 'lzss', 10: 'mixed-rle', 11: 'compact-huffman', 12: 'small-lz', 13: 'bwt+mtf+huffman', 14: 'word-dictionary', 15: 'word-delta+bwt', 16: 'pcm16-delta+lzss+huffman', 18: 'pcm16-predictor+bwt', 19: 'csv-columns+bwt', 20: 'text-tokens+bwt', 21: 'json-table+bwt', 22: 'csv-typed-columns+bwt', 23: 'phrase-dictionary+bwt', 24: 'ads-txt+bwt' }
 };
 
-export const _testInternals = { lzssEncode, lzssDecode, smallLzEncode, smallLzDecode, wordDictionaryEncode, textTokenEncode, csvTypedTransform, bwtEncode, bwtDecode, mtfRunsEncode, mtfRunsDecode, mtfBinaryEncode, mtfBinaryDecode, arithmeticEncode, arithmeticDecode, contextBlocksEncode, contextBlocksDecode, numericTransform, transposeBytes, untransposeBytes, chooseTransposeParameters, buildHuffman, decodeHuffman, lzTokenHuffmanEncode, lzTokenHuffmanDecode, chooseRecordStride };
+export const _testInternals = { lzssEncode, lzssDecode, smallLzEncode, smallLzDecode, wordDictionaryEncode, textTokenEncode, phraseDictionaryEncode, adsTxtEncode, csvTypedTransform, bwtEncode, bwtDecode, mtfRunsEncode, mtfRunsDecode, mtfBinaryEncode, mtfBinaryDecode, arithmeticEncode, arithmeticDecode, contextBlocksEncode, contextBlocksDecode, numericTransform, transposeBytes, untransposeBytes, chooseTransposeParameters, buildHuffman, decodeHuffman, lzTokenHuffmanEncode, lzTokenHuffmanDecode, chooseRecordStride };
