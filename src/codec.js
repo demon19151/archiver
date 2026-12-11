@@ -1517,6 +1517,133 @@ function phraseDictionaryDecode(payload, outputSize) {
   return output;
 }
 
+// ReportLab and similar PDF producers often wrap already-compressed streams
+// in canonical ASCII85. Decode those wrappers before the general compressor;
+// the exact canonical representation can be restored after decompression.
+function ascii85Decode(input) {
+  const output = [];
+  const group = [];
+  for (const byte of input) {
+    if (byte <= 32) continue;
+    if (byte === 122) { // z: four zero bytes
+      if (group.length) return null;
+      output.push(0, 0, 0, 0);
+      continue;
+    }
+    if (byte < 33 || byte > 117) return null;
+    group.push(byte - 33);
+    if (group.length === 5) {
+      let value = 0;
+      for (const digit of group) value = value * 85 + digit;
+      output.push((value >>> 24) & 0xff, (value >>> 16) & 0xff, (value >>> 8) & 0xff, value & 0xff);
+      group.length = 0;
+    }
+  }
+  if (group.length === 1) return null;
+  if (group.length) {
+    const count = group.length;
+    while (group.length < 5) group.push(84);
+    let value = 0;
+    for (const digit of group) value = value * 85 + digit;
+    for (let i = 0; i < count - 1; i++) output.push((value >>> (24 - i * 8)) & 0xff);
+  }
+  return Buffer.from(output);
+}
+
+function ascii85Encode(input) {
+  const output = [];
+  for (let start = 0; start < input.length; start += 4) {
+    const count = Math.min(4, input.length - start);
+    let value = 0;
+    for (let i = 0; i < 4; i++) value = value * 256 + (i < count ? input[start + i] : 0);
+    if (count === 4 && value === 0) {
+      output.push(122);
+      continue;
+    }
+    const digits = Buffer.allocUnsafe(5);
+    for (let i = 4; i >= 0; i--) {
+      digits[i] = 33 + (value % 85);
+      value = Math.floor(value / 85);
+    }
+    for (let i = 0; i < count + 1; i++) output.push(digits[i]);
+  }
+  return Buffer.from(output);
+}
+
+function pdfAscii85Transform(input) {
+  if (input.length < 8 || input.subarray(0, 5).toString('latin1') !== '%PDF-') return null;
+  const text = input.toString('latin1');
+  const streamPattern = /stream\r?\n/g;
+  const records = [];
+  const chunks = [];
+  let cursor = 0;
+  let match;
+  while ((match = streamPattern.exec(text))) {
+    const dataStart = match.index + match[0].length;
+    const terminator = text.indexOf('~>', dataStart);
+    if (terminator < 0) break;
+    const objectStart = text.lastIndexOf('endobj', match.index);
+    const dictionary = text.slice(objectStart < 0 ? 0 : objectStart + 6, match.index);
+    if (!/\/ASCII85Decode\b/.test(dictionary)) continue;
+    const raw = input.subarray(dataStart, terminator);
+    const decoded = ascii85Decode(raw);
+    if (!decoded || !ascii85Encode(decoded).equals(raw)) continue;
+    chunks.push(input.subarray(cursor, dataStart), decoded);
+    records.push({
+      literalLength: dataStart - cursor,
+      encodedLength: raw.length,
+      decodedLength: decoded.length
+    });
+    cursor = terminator + 2;
+    streamPattern.lastIndex = cursor;
+  }
+  if (!records.length) return null;
+  chunks.push(input.subarray(cursor));
+  const transformed = Buffer.concat(chunks);
+  if (transformed.length >= input.length) return null;
+  const mapParts = [Buffer.from([1]), Buffer.from(writeVarUint(records.length)), Buffer.from(writeVarUint(transformed.length))];
+  for (const record of records) {
+    mapParts.push(Buffer.from(writeVarUint(record.literalLength)));
+    mapParts.push(Buffer.from(writeVarUint(record.encodedLength)));
+    mapParts.push(Buffer.from(writeVarUint(record.decodedLength)));
+  }
+  const map = Buffer.concat(mapParts);
+  return { transformed, map };
+}
+
+function pdfAscii85Restore(input, params, outputSize) {
+  if (!params.length || params[0] !== 1) fail('invalid_archive', 'Некорректные параметры PDF ASCII85');
+  const state = { position: 1 };
+  const count = readVarUint(params, state);
+  const transformedSize = readVarUint(params, state);
+  if (!count || count > 65536 || transformedSize !== input.length) fail('invalid_archive', 'Некорректная карта PDF ASCII85');
+  const output = Buffer.allocUnsafe(outputSize);
+  let inputPosition = 0;
+  let outputPosition = 0;
+  for (let i = 0; i < count; i++) {
+    const literalLength = readVarUint(params, state);
+    const encodedLength = readVarUint(params, state);
+    const decodedLength = readVarUint(params, state);
+    if (inputPosition + literalLength + decodedLength > input.length) fail('invalid_archive', 'Обрезанный PDF ASCII85 поток');
+    input.copy(output, outputPosition, inputPosition, inputPosition + literalLength);
+    inputPosition += literalLength;
+    outputPosition += literalLength;
+    const decoded = input.subarray(inputPosition, inputPosition + decodedLength);
+    const encoded = ascii85Encode(decoded);
+    if (encoded.length !== encodedLength || outputPosition + encoded.length + 2 > output.length) fail('invalid_archive', 'Некорректный PDF ASCII85 блок');
+    encoded.copy(output, outputPosition);
+    inputPosition += decodedLength;
+    outputPosition += encoded.length;
+    output[outputPosition++] = 126;
+    output[outputPosition++] = 62;
+  }
+  if (state.position !== params.length || inputPosition > input.length || outputPosition + input.length - inputPosition !== output.length) {
+    fail('invalid_archive', 'Некорректная карта PDF ASCII85');
+  }
+  input.copy(output, outputPosition, inputPosition);
+  return output;
+}
+
 function adsTxtEncode(input) {
   const text = input.toString('utf8');
   if (text.includes('\ufffd')) return null;
@@ -2526,6 +2653,22 @@ export function compress(inputData) {
       ? Buffer.from([input[0]])
       : Buffer.from([COMPACT_ONE_BYTE_MARKER, input[0]]);
   }
+  const pdfAscii85 = pdfAscii85Transform(input);
+  if (pdfAscii85) {
+    const transformedArchive = compress(pdfAscii85.transformed);
+    // The wrapped archive below is decoded by method 25. Keep the original
+    // checksum in the outer archive and store the inner SARC archive as its
+    // payload, so the normal decoder still validates the restored PDF bytes.
+    const params = Buffer.concat([
+      Buffer.from(writeVarUint(pdfAscii85.map.length)),
+      pdfAscii85.map,
+      Buffer.from(writeVarUint(transformedArchive.length))
+    ]);
+    const total = 1 + writeVarUint(25).length + writeVarUint(input.length).length + 4 + writeVarUint(params.length).length + params.length + transformedArchive.length;
+    if (total < input.length + 5) {
+      return createArchive(25, input, params, transformedArchive, sha256(input));
+    }
+  }
   const checksum = sha256(input);
   let best = { method: 0, params: Buffer.alloc(0), payload: input, total: input.length + 5 };
 
@@ -2668,6 +2811,15 @@ export function compress(inputData) {
       const params = huffmanParams(lzHuffman);
       considerHuffman(1, params, lzHuffman.data);
     }
+  }
+
+  // Documents and container files often repeat resources farther apart than
+  // the regular 64 KiB LZ window. Let a bounded wide-window token candidate
+  // compete with the current winner; the archive stores the distance mode
+  // explicitly. The extra pass is capped at 2 MiB to keep larger inputs fast.
+  if (input.length > 2 * WINDOW_SIZE && input.length <= 2 * 1024 * 1024) {
+    const wideLz = lzssEncode(input, Math.max(searchLimit, 24), TOKEN_WINDOW_SIZE);
+    considerTokenLz(wideLz, true);
   }
 
   const directHuffman = buildHuffman(input);
@@ -3070,6 +3222,17 @@ export function decompress(archiveData) {
     output = phraseDictionaryDecode(header.payload, header.originalSize);
   } else if (header.method === 24) {
     output = adsTxtDecode(header.payload, header.originalSize);
+  } else if (header.method === 25) {
+    if (header.params.length < 2) fail('invalid_archive', 'Некорректные параметры PDF ASCII85');
+    const state = { position: 0 };
+    const mapLength = readVarUint(header.params, state);
+    if (mapLength > header.params.length - state.position) fail('invalid_archive', 'Обрезанные параметры PDF ASCII85');
+    const map = header.params.subarray(state.position, state.position + mapLength);
+    state.position += mapLength;
+    const archiveLength = readVarUint(header.params, state);
+    if (archiveLength !== header.payload.length || state.position !== header.params.length) fail('invalid_archive', 'Некорректный вложенный PDF архив');
+    const transformed = decompress(header.payload);
+    output = pdfAscii85Restore(transformed, map, header.originalSize);
   } else if (header.method === 2) {
     const huffman = parseHuffman(header);
     if (huffman.decodedSize !== header.originalSize) fail('invalid_archive', 'Размер Хаффмана не совпадает с исходным');
@@ -3098,7 +3261,7 @@ export const formatInfo = {
   version: VERSION,
   headerSize: 5,
   storeHeaderSize: 5,
-  methods: { 0: 'store', 1: 'lzss+huffman', 2: 'huffman', 3: 'delta+lzss+huffman', 4: 'rle', 5: 'repeat', 6: 'transform+lzss+huffman', 7: 'record-context+bwt', 8: 'lz-token+huffman', 9: 'lzss', 10: 'mixed-rle', 11: 'compact-huffman', 12: 'small-lz', 13: 'bwt+mtf+huffman', 14: 'word-dictionary', 15: 'word-delta+bwt', 16: 'pcm16-delta+lzss+huffman', 18: 'pcm16-predictor+bwt', 19: 'csv-columns+bwt', 20: 'text-tokens+bwt', 21: 'json-table+bwt', 22: 'csv-typed-columns+bwt', 23: 'phrase-dictionary+bwt', 24: 'ads-txt+bwt' }
+  methods: { 0: 'store', 1: 'lzss+huffman', 2: 'huffman', 3: 'delta+lzss+huffman', 4: 'rle', 5: 'repeat', 6: 'transform+lzss+huffman', 7: 'record-context+bwt', 8: 'lz-token+huffman', 9: 'lzss', 10: 'mixed-rle', 11: 'compact-huffman', 12: 'small-lz', 13: 'bwt+mtf+huffman', 14: 'word-dictionary', 15: 'word-delta+bwt', 16: 'pcm16-delta+lzss+huffman', 18: 'pcm16-predictor+bwt', 19: 'csv-columns+bwt', 20: 'text-tokens+bwt', 21: 'json-table+bwt', 22: 'csv-typed-columns+bwt', 23: 'phrase-dictionary+bwt', 24: 'ads-txt+bwt', 25: 'pdf-ascii85+inner' }
 };
 
-export const _testInternals = { lzssEncode, lzssDecode, smallLzEncode, smallLzDecode, wordDictionaryEncode, textTokenEncode, phraseDictionaryEncode, adsTxtEncode, csvTypedTransform, bwtEncode, bwtDecode, mtfRunsEncode, mtfRunsDecode, mtfBinaryEncode, mtfBinaryDecode, arithmeticEncode, arithmeticDecode, contextBlocksEncode, contextBlocksDecode, numericTransform, transposeBytes, untransposeBytes, chooseTransposeParameters, buildHuffman, decodeHuffman, lzTokenHuffmanEncode, lzTokenHuffmanDecode, chooseRecordStride };
+export const _testInternals = { lzssEncode, lzssDecode, smallLzEncode, smallLzDecode, wordDictionaryEncode, textTokenEncode, phraseDictionaryEncode, adsTxtEncode, csvTypedTransform, bwtEncode, bwtDecode, mtfRunsEncode, mtfRunsDecode, mtfBinaryEncode, mtfBinaryDecode, arithmeticEncode, arithmeticDecode, contextBlocksEncode, contextBlocksDecode, numericTransform, transposeBytes, untransposeBytes, chooseTransposeParameters, buildHuffman, decodeHuffman, lzTokenHuffmanEncode, lzTokenHuffmanDecode, chooseRecordStride, pdfAscii85Transform, pdfAscii85Restore };
