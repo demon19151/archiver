@@ -118,6 +118,9 @@ node scripts/benchmark-speed.js 5ac01ed path/to/file.txt
 Разделение hex-представлений, побайтовые столбцы CSV, новый режим BWT и
 устранение повторных проходов: [docs/combined-optimization.md](docs/combined-optimization.md).
 
+Фазовый дельта-кодер числовых полей и проверка цели по открытому набору:
+[docs/target-8-audit.md](docs/target-8-audit.md).
+
 ```bash
 node scripts/compare-generality.js ce45ca4 --audio
 node scripts/compare-suite.js ce45ca4 --exclude-media TestFile

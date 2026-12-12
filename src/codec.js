@@ -2684,11 +2684,13 @@ function contextBlocksDecode(payload, outputSize) {
       bwtDecode(mtfRunsDecode(runs, length), primary).copy(output, written);
     } else if (mode >= 3 && mode <= 6) {
       const primary = readVarUint(payload, state);
+      if(primary>=length)fail('invalid_archive','Некорректная позиция BWT');
       const symbols = readVarUint(payload, state);
       const dataLength = readVarUint(payload, state);
-      if (primary >= length || !symbols || symbols > length * 2 + 8 || dataLength < 5 || dataLength > payload.length - state.position) fail('invalid_archive', 'Некорректный арифметический блок BWT');
+      if (dataLength < 5 || dataLength > payload.length - state.position) fail('invalid_archive', 'Некорректный арифметический блок BWT');
       const data = payload.subarray(state.position, state.position + dataLength);
       state.position += dataLength;
+      if(!symbols||symbols>length*2+8)fail('invalid_archive','Некорректное число арифметических символов');
       const ranks = arithmeticDecode(data, symbols, mode === 3 ? 8 : 9, mode !== 5, mode === 6);
       const sorted = mode === 3 ? mtfRunsDecode(ranks, length) : mtfBinaryDecode(ranks, length);
       bwtDecode(sorted, primary).copy(output, written);
