@@ -1,6 +1,7 @@
 // Bounded-memory context prediction for arbitrary bytes. Tables learn from the
 // input only; no external dictionary or platform compression is used.
-function process(input, outputSize, decoding, budget = Infinity, calibrated = false) {
+function process(input, outputSize, decoding, budget = Infinity, calibrated = false, calibration = {}) {
+  const blend=calibration.blend??1,rate=calibration.rate??16;
   const tableSize = 1 << 18;
   const counts = new Uint32Array(256 + 65536 + (calibrated ? 6 : 5) * tableSize);
   const sse = calibrated ? new Uint16Array(256 * 33) : null;
@@ -79,14 +80,14 @@ function process(input, outputSize, decoding, budget = Infinity, calibrated = fa
         const bin=Math.min(31,probability>>>7), fraction=probability-bin*128;
         si=node*33+bin;
         const adjusted=Math.floor((sse[si]*(128-fraction)+sse[si+1]*fraction)/128);
-        probability=Math.max(1,Math.min(4095,Math.floor((probability+adjusted)/2)));
+        probability=Math.max(1,Math.min(4095,Math.floor((probability*blend+adjusted)/(blend+1))));
       }
       const split = low + Math.floor((high - low + 1) * probability / 4096);
       const bit = decoding ? Number(code >= split) : (input[at] >>> shift) & 1;
       if (sse) {
         const target=bit?0:4095;
-        sse[si]+=Math.floor((target-sse[si])/16);
-        sse[si+1]+=Math.floor((target-sse[si+1])/16);
+        sse[si]+=Math.floor((target-sse[si])/rate);
+        sse[si+1]+=Math.floor((target-sse[si+1])/rate);
       }
       if (bit) low = split; else high = split - 1;
       for (let level = 0; level < indices.length; level++) {
@@ -141,12 +142,12 @@ export function mixedContextDecode(input, outputSize) {
   return output;
 }
 
-export function calibratedContextEncode(input, budget=Infinity) {
-  return process(input,input.length,false,budget,true);
+export function calibratedContextEncode(input, budget=Infinity, blend=1, rate=16) {
+  return process(input,input.length,false,budget,true,{blend,rate});
 }
 
-export function calibratedContextDecode(input,outputSize) {
-  const output=process(input,outputSize,true,Infinity,true);
-  if (!calibratedContextEncode(output).equals(input)) throw new Error('Invalid calibrated context termination');
+export function calibratedContextDecode(input,outputSize,blend=1,rate=16) {
+  const output=process(input,outputSize,true,Infinity,true,{blend,rate});
+  if (!calibratedContextEncode(output,Infinity,blend,rate).equals(input)) throw new Error('Invalid calibrated context termination');
   return output;
 }

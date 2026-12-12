@@ -3008,6 +3008,20 @@ export function compress(inputData) {
   return compressInternal(inputData, true);
 }
 
+function repeatedPrefix(input){
+  if(input.length<8192||input.length>2*1024*1024)return null;
+  const sampleSize=Math.min(input.length,8192),sample=input.subarray(0,sampleSize);
+  const prefix=new Uint16Array(sampleSize);
+  for(let i=1;i<sampleSize;i++){let j=prefix[i-1];while(j&&sample[i]!==sample[j])j=prefix[j-1];if(sample[i]===sample[j])j++;prefix[i]=j;}
+  const period=sampleSize-prefix[sampleSize-1];
+  if(period<32||period>2048||sampleSize<period*8)return null;
+  for(let i=period;i<sampleSize;i++)if(sample[i]!==sample[i%period])return null;
+  let end=sampleSize;
+  while(end<input.length&&input[end]===input[end%period])end++;
+  if(end-period<8192||end-period<period*8||end-period<4096)return null;
+  return {period,end,removed:end-period};
+}
+
 function compressInternal(inputData, allowPdf, allowSegments = true, allowRepresentations = true) {
   const input = Buffer.isBuffer(inputData) ? inputData : Buffer.from(inputData);
   if (input.length > MAX_ORIGINAL_SIZE) fail('input_too_large', 'Файл превышает допустимый размер', 413);
@@ -3227,6 +3241,15 @@ function compressInternal(inputData, allowPdf, allowSegments = true, allowRepres
       const params = huffmanParams(lzHuffman);
       considerHuffman(1, params, lzHuffman.data);
     }
+  }
+  const prefixRepeat=allowRepresentations?repeatedPrefix(input):null;
+  if(prefixRepeat){
+    const repetitions=Math.floor(prefixRepeat.end/prefixRepeat.period);
+    const packed=Buffer.concat([input.subarray(0,prefixRepeat.period),input.subarray(repetitions*prefixRepeat.period)]);
+    const inner=compressInternal(packed,false,false,false);
+    const params=Buffer.from([prefixRepeat.period,repetitions,prefixRepeat.end%prefixRepeat.period,packed.length].flatMap(writeVarUint));
+    const payload=inner,total=encodedSize(41,params,payload);
+    if(total<best.total)best={method:41,params,payload,total};
   }
 
   // Documents and container files often repeat resources farther apart than
@@ -3816,6 +3839,17 @@ export function decompress(archiveData) {
     if(header.payload.length>2){const inner=readHeader(header.payload);if([25,31,38,39].includes(inner.method)||inner.originalSize!==size)fail('invalid_archive','Некорректная вложенная таблица');}
     try{output=joinDelimited(decompress(header.payload),rows,width,header.originalSize);}
     catch{fail('invalid_archive','Некорректный поток таблицы');}
+  } else if(header.method===41){
+    if(header.originalSize>2*1024*1024)fail('invalid_archive','Слишком большой поток повторяющегося префикса');
+    const state={position:0},period=readVarUint(header.params,state),repetitions=readVarUint(header.params,state),remainder=readVarUint(header.params,state),packedSize=readVarUint(header.params,state);
+    if(state.position!==header.params.length||period<32||period>2048||repetitions<8||period*repetitions>header.originalSize||remainder>=period||packedSize<period+remainder||repetitions*period+packedSize-period!==header.originalSize)fail('invalid_archive','Некорректные параметры повторяющегося префикса');
+    if(header.payload.length>2){const nested=readHeader(header.payload);if([25,31,38,39,41].includes(nested.method)||nested.originalSize!==packedSize)fail('invalid_archive','Рекурсивный поток префикса');}
+    const packed=decompress(header.payload);
+    if(packed.length!==packedSize)fail('invalid_archive','Размер повторяющегося шаблона не совпадает');
+    const pattern=packed.subarray(0,period);
+    output=Buffer.allocUnsafe(header.originalSize);let written=0;
+    for(let n=0;n<repetitions;n++){pattern.copy(output,written);written+=period;}
+    packed.copy(output,written,period);
   } else if (header.method === 38) {
     if(header.originalSize>2*1024*1024)fail('invalid_archive','Слишком большой hex-поток');
     const state={position:0},count=readVarUint(header.params,state),streams=[];
@@ -3907,7 +3941,7 @@ export const formatInfo = {
   version: VERSION,
   headerSize: 5,
   storeHeaderSize: 5,
-  methods: { 0: 'store', 1: 'lzss+huffman', 2: 'huffman', 3: 'delta+lzss+huffman', 4: 'rle', 5: 'repeat', 6: 'transform+lzss+huffman', 7: 'record-context+bwt', 8: 'lz-token+huffman', 9: 'lzss', 10: 'mixed-rle', 11: 'compact-huffman', 12: 'small-lz', 13: 'bwt+mtf+huffman', 14: 'word-dictionary', 15: 'word-delta+bwt', 16: 'pcm16-delta+lzss+huffman', 18: 'pcm16-predictor+bwt', 19: 'csv-columns+bwt', 20: 'text-tokens+bwt', 21: 'json-table+bwt', 22: 'csv-typed-columns+bwt', 23: 'phrase-dictionary+bwt', 24: 'ads-txt+bwt', 25: 'pdf-ascii85+inner', 26: 'grouped-lz+huffman', 27: 'ppm', 28: 'byte-context', 29: 'ppm-high', 30: 'mixed-context', 31: 'segmented', 32: 'pcm-predictor+rice', 33: 'transform+grouped-lz', 34: 'packed-text+bwt', 35: 'lz+arithmetic', 36: 'calibrated-context', 37: 'hex+calibrated-context', 38: 'hex-lanes+inner', 39: 'delimited-lanes+inner' }
+  methods: {0:'store',1:'lzss+huffman',2:'huffman',3:'delta+lzss+huffman',4:'rle',5:'repeat',6:'transform+lzss+huffman',7:'record-context+bwt',8:'lz-token+huffman',9:'lzss',10:'mixed-rle',11:'compact-huffman',12:'small-lz',13:'bwt+mtf+huffman',14:'word-dictionary',15:'word-delta+bwt',16:'pcm16-delta+lzss+huffman',18:'pcm16-predictor+bwt',19:'csv-columns+bwt',20:'text-tokens+bwt',21:'json-table+bwt',22:'csv-typed-columns+bwt',23:'phrase-dictionary+bwt',24:'ads-txt+bwt',25:'pdf-ascii85+inner',26:'grouped-lz+huffman',27:'ppm',28:'byte-context',29:'ppm-high',30:'mixed-context',31:'segmented',32:'pcm-predictor+rice',33:'transform+grouped-lz',34:'packed-text+bwt',35:'lz+arithmetic',36:'calibrated-context',37:'hex+calibrated-context',38:'hex-lanes+inner',39:'delimited-lanes+inner',41:'periodic-prefix+inner'}
 };
 
 export const _testInternals = { packedTextEncode, csvColumnTransform, mtfStreams, costLzEncode, groupedLzEncode, groupedLzDecode, lzssEncode, lzssDecode, smallLzEncode, smallLzDecode, wordDictionaryEncode, textTokenEncode, phraseDictionaryEncode, adsTxtEncode, csvTypedTransform, bwtEncode, bwtDecode, mtfRunsEncode, mtfRunsDecode, mtfBinaryEncode, mtfBinaryDecode, arithmeticEncode, arithmeticDecode, contextBlocksEncode, contextBlocksDecode, numericTransform, transposeBytes, untransposeBytes, chooseTransposeParameters, buildHuffman, decodeHuffman, lzTokenHuffmanEncode, lzTokenHuffmanDecode, chooseRecordStride, pdfAscii85Transform, pdfAscii85Restore };

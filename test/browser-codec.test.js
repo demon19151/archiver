@@ -93,6 +93,9 @@ test('browser worker produces server-compatible archives, including large files'
     const table=splitDelimited(tableInput),tablePayload=compress(table.raw),tableParams=Buffer.concat([varint(table.rows),varint(table.width),varint(table.raw.length)]);
     const tableArchive=Buffer.concat([Buffer.from([239,39]),varint(tableInput.length),createHash('sha256').update(tableInput).digest().subarray(0,4),varint(tableParams.length),tableParams,tablePayload]);
     assert.deepEqual(callWorker('decompress',tableArchive),tableInput);
+    const prefix=Buffer.from('repeatable prefix with enough diverse chars: 0123456789 abcdef\r\n'),tail=Buffer.from('different tail; '.repeat(30)),repeatInput=Buffer.concat([prefix,...Array.from({length:500},()=>prefix),tail]),repeatArchive=compress(repeatInput);
+    assert.equal(repeatArchive[1],41);
+    assert.deepEqual(callWorker('decompress',repeatArchive),repeatInput);
 
     const corrupt = compress(Buffer.from('checksum verification'));
     corrupt[1] ^= 1;

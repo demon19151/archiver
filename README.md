@@ -121,6 +121,9 @@ node scripts/benchmark-speed.js 5ac01ed path/to/file.txt
 Фазовый дельта-кодер числовых полей и проверка цели по открытому набору:
 [docs/target-8-audit.md](docs/target-8-audit.md).
 
+Обобщённое сжатие повторяющихся префиксов с произвольным хвостом:
+метод 41 и регрессии для периодического текста.
+
 ```bash
 node scripts/compare-generality.js ce45ca4 --audio
 node scripts/compare-suite.js ce45ca4 --exclude-media TestFile

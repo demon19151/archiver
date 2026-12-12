@@ -65,6 +65,25 @@ test('new candidate selection round-trips independent generated records',()=>{
   }
 });
 
+test('periodic prefix plus nonperiodic tail restores exact bytes and rejects bad counts',()=>{
+  const pattern=Buffer.from('repeatable short prefix with enough diverse symbols: \u0000\u0001/\r\n'),partial=pattern.subarray(0,11),tail=Buffer.from('tail has distinct punctuation and a checksum. '.repeat(18));
+  const repetitions=900,input=Buffer.concat([...Array.from({length:repetitions},()=>pattern),partial,tail]);
+  const packed=Buffer.concat([pattern,partial,tail]),inner=compress(packed),params=Buffer.concat([varint(pattern.length),varint(repetitions),varint(partial.length),varint(packed.length)]),bytes=archive(41,input,params,inner);
+  assert.deepEqual(decompress(bytes),input);
+  assert.throws(()=>decompress(bytes.subarray(0,-1)),ArchiveError);
+  const badParams=Buffer.concat([varint(pattern.length),varint(repetitions+1),varint(partial.length),varint(packed.length)]);
+  assert.throws(()=>decompress(archive(41,input,badParams,inner)),ArchiveError);
+  assert.throws(()=>decompress(archive(41,input,Buffer.concat([varint(pattern.length),varint(0x7fffffff),varint(partial.length),varint(packed.length)]),inner)),ArchiveError);
+});
+
+test('a second deterministic repeated-prefix pattern is selected without filename rules',()=>{
+  const pattern=Buffer.from('abcdefghijklmno-0123456789\r\n'),tail=Buffer.from('a non-periodic suffix with several distinct values '.repeat(24));
+  const input=Buffer.concat([...Array.from({length:720},()=>pattern),pattern.subarray(0,7),tail]);
+  const bytes=compress(input);
+  assert.deepEqual(decompress(bytes),input);
+  assert.ok(bytes.length<input.length/20);
+});
+
 test('hex lanes preserve arbitrary surrounding bytes, letter case, maps and partial runs',()=>{
   for(const [name,input] of representationFixtures()){
     const lanes=splitHexLanes(input);
