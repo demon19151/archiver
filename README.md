@@ -111,6 +111,10 @@ node scripts/benchmark-speed.js 5ac01ed path/to/file.txt
 Дополнительное ускорение без изменения размеров на проверенных наборах:
 [docs/speed-followup.md](docs/speed-followup.md).
 
+Новые арифметические и контекстные кандидаты, их выигрыш и затраты времени:
+[docs/stronger-models.md](docs/stronger-models.md). Текст для двух слайдов:
+[docs/presentation.md](docs/presentation.md).
+
 ```bash
 node scripts/compare-generality.js ce45ca4 --audio
 node scripts/compare-suite.js ce45ca4 --exclude-media TestFile

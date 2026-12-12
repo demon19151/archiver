@@ -1,7 +1,9 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { ppmEncode, ppmDecode, ppmHighEncode, ppmHighDecode } from './ppm.js';
 import { contextEncode, contextDecode } from './context-model.js';
-import { mixedContextEncode, mixedContextDecode } from './context-mixer.js';
+import { mixedContextEncode, mixedContextDecode, calibratedContextEncode, calibratedContextDecode } from './context-mixer.js';
+import { lzRangeEncode, lzRangeDecode } from './lz-range.js';
+import { hexPack, hexUnpack } from './hex-transform.js';
 import { wavLayout, pcmRiceEncode, pcmRiceDecode } from './pcm-rice.js';
 
 export const MAX_ORIGINAL_SIZE = 128 * 1024 * 1024;
@@ -3075,6 +3077,19 @@ function compressInternal(inputData, allowPdf, allowSegments = true) {
     const total = encodedSize(33, params, candidate.payload);
     if (total < best.total) best = { method: 33, params, payload: candidate.payload, total };
   };
+  const considerRangeLz = seed => {
+    if (audio || input.length<4096 || input.length>1024*1024 || best.total<input.length*0.2) return;
+    const parsed=costLzEncode(input,seed,true);
+    for(const mode of [0,1]) {
+      const params=Buffer.from([mode]);
+      for(const stream of parsed?[seed,parsed]:[seed]) {
+        const payload=lzRangeEncode(input,stream,mode,best.total-encodedSize(35,params,Buffer.alloc(0)));
+        if(!payload)continue;
+        const total=encodedSize(35,params,payload);
+        if(total<best.total)best={method:35,params,payload,total};
+      }
+    }
+  };
 
   const period = repeatedPeriod(input);
   if (period) {
@@ -3102,6 +3117,7 @@ function compressInternal(inputData, allowPdf, allowSegments = true) {
     if (input.length > WINDOW_SIZE && input.length <= 2 * 1024 * 1024 && best.method === 0) {
       const lz = lzssEncode(input, 12, TOKEN_WINDOW_SIZE);
       considerTokenLz(lz, true);
+      if(best.method!==0)considerRangeLz(lz);
     }
     return createArchive(best.method, input, best.params, best.payload, checksum);
   }
@@ -3380,6 +3396,20 @@ function compressInternal(inputData, allowPdf, allowSegments = true) {
       const total = encodedSize(30, params, payload);
       if (total < best.total) best = { method: 30, params, payload, total };
     }
+    const calibrated=calibratedContextEncode(input,best.total-encodedSize(36,params,Buffer.alloc(0)));
+    if(calibrated){
+      const total=encodedSize(36,params,calibrated);
+      if(total<best.total)best={method:36,params,payload:calibrated,total};
+    }
+    const packed=naturalText?hexPack(input):null;
+    if(packed){
+      const parameters=Buffer.from(writeVarUint(packed.length));
+      const payload=calibratedContextEncode(packed,best.total-encodedSize(37,parameters,Buffer.alloc(0)));
+      if(payload){
+        const total=encodedSize(37,parameters,payload);
+        if(total<best.total)best={method:37,params:parameters,payload,total};
+      }
+    }
   }
   if (naturalText && input.length > 16 * 1024 && input.length <= 1024 * 1024 && best.total > input.length * 0.12) {
     // Prefixes can favor a different context order than the complete document.
@@ -3402,6 +3432,9 @@ function compressInternal(inputData, allowPdf, allowSegments = true) {
       const total = encodedSize(26, candidate.params, candidate.payload);
       if (total < best.total) best = { method: 26, ...candidate, total };
     }
+  }
+  if(allowSegments && input.length>=4096 && input.length<=1024*1024 && best.total>=input.length*0.2 && !audio){
+    considerRangeLz(lzssEncode(input,24,TOKEN_WINDOW_SIZE));
   }
   // Mixed files may contain text, noise and padding in separate regions. Only
   // run local encoders when full-file windows actually differ in entropy.
@@ -3733,6 +3766,22 @@ export function decompress(archiveData) {
       restored.copy(output, start);
     }
     if (state.position !== header.payload.length) fail('invalid_archive', 'Лишние данные блочного архива');
+  } else if (header.method === 35) {
+    if(header.originalSize>1024*1024||header.params.length!==1||header.params[0]>1)fail('invalid_archive','Некорректные параметры арифметического LZ');
+    try{output=lzRangeDecode(header.payload,header.originalSize,header.params[0]);}
+    catch{fail('invalid_archive','Некорректный поток арифметического LZ');}
+  } else if (header.method === 36 || header.method === 37) {
+    if(header.originalSize>32*1024)fail('invalid_archive','Слишком большой контекстный поток');
+    try{
+      if(header.method===36){
+        if(header.params.length)throw new Error('Invalid parameters');
+        output=calibratedContextDecode(header.payload,header.originalSize);
+      }else{
+        const state={position:0},size=readVarUint(header.params,state);
+        if(state.position!==header.params.length||size>=header.originalSize)throw new Error('Invalid packed size');
+        output=hexUnpack(calibratedContextDecode(header.payload,size),header.originalSize);
+      }
+    }catch{fail('invalid_archive','Некорректный калиброванный поток');}
   } else if (header.method === 34) {
     if (header.originalSize > 2 * 1024 * 1024) fail('invalid_archive', 'Слишком большой словарный текст');
     output = packedTextDecode(header.payload, header.params, header.originalSize);
@@ -3793,7 +3842,7 @@ export const formatInfo = {
   version: VERSION,
   headerSize: 5,
   storeHeaderSize: 5,
-  methods: { 0: 'store', 1: 'lzss+huffman', 2: 'huffman', 3: 'delta+lzss+huffman', 4: 'rle', 5: 'repeat', 6: 'transform+lzss+huffman', 7: 'record-context+bwt', 8: 'lz-token+huffman', 9: 'lzss', 10: 'mixed-rle', 11: 'compact-huffman', 12: 'small-lz', 13: 'bwt+mtf+huffman', 14: 'word-dictionary', 15: 'word-delta+bwt', 16: 'pcm16-delta+lzss+huffman', 18: 'pcm16-predictor+bwt', 19: 'csv-columns+bwt', 20: 'text-tokens+bwt', 21: 'json-table+bwt', 22: 'csv-typed-columns+bwt', 23: 'phrase-dictionary+bwt', 24: 'ads-txt+bwt', 25: 'pdf-ascii85+inner', 26: 'grouped-lz+huffman', 27: 'ppm', 28: 'byte-context', 29: 'ppm-high', 30: 'mixed-context', 31: 'segmented', 32: 'pcm-predictor+rice', 33: 'transform+grouped-lz', 34: 'packed-text+bwt' }
+  methods: { 0: 'store', 1: 'lzss+huffman', 2: 'huffman', 3: 'delta+lzss+huffman', 4: 'rle', 5: 'repeat', 6: 'transform+lzss+huffman', 7: 'record-context+bwt', 8: 'lz-token+huffman', 9: 'lzss', 10: 'mixed-rle', 11: 'compact-huffman', 12: 'small-lz', 13: 'bwt+mtf+huffman', 14: 'word-dictionary', 15: 'word-delta+bwt', 16: 'pcm16-delta+lzss+huffman', 18: 'pcm16-predictor+bwt', 19: 'csv-columns+bwt', 20: 'text-tokens+bwt', 21: 'json-table+bwt', 22: 'csv-typed-columns+bwt', 23: 'phrase-dictionary+bwt', 24: 'ads-txt+bwt', 25: 'pdf-ascii85+inner', 26: 'grouped-lz+huffman', 27: 'ppm', 28: 'byte-context', 29: 'ppm-high', 30: 'mixed-context', 31: 'segmented', 32: 'pcm-predictor+rice', 33: 'transform+grouped-lz', 34: 'packed-text+bwt', 35: 'lz+arithmetic', 36: 'calibrated-context', 37: 'hex+calibrated-context' }
 };
 
 export const _testInternals = { packedTextEncode, csvColumnTransform, mtfStreams, costLzEncode, groupedLzEncode, groupedLzDecode, lzssEncode, lzssDecode, smallLzEncode, smallLzDecode, wordDictionaryEncode, textTokenEncode, phraseDictionaryEncode, adsTxtEncode, csvTypedTransform, bwtEncode, bwtDecode, mtfRunsEncode, mtfRunsDecode, mtfBinaryEncode, mtfBinaryDecode, arithmeticEncode, arithmeticDecode, contextBlocksEncode, contextBlocksDecode, numericTransform, transposeBytes, untransposeBytes, chooseTransposeParameters, buildHuffman, decodeHuffman, lzTokenHuffmanEncode, lzTokenHuffmanDecode, chooseRecordStride, pdfAscii85Transform, pdfAscii85Restore };

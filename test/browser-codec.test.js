@@ -12,7 +12,10 @@ import { compressionFixtures } from '../fixtures/compression.js';
 import { generalityFixtures } from '../fixtures/generality.js';
 import { makeWav } from '../fixtures/audio.js';
 import { ppmHighEncode } from '../src/ppm.js';
-import { mixedContextEncode } from '../src/context-mixer.js';
+import { mixedContextEncode, calibratedContextEncode } from '../src/context-mixer.js';
+import { lzRangeEncode } from '../src/lz-range.js';
+import { hexPack } from '../src/hex-transform.js';
+import { _testInternals as codec } from '../src/codec.js';
 import { createHash } from 'node:crypto';
 
 test('browser worker produces server-compatible archives, including large files', async () => {
@@ -65,10 +68,15 @@ test('browser worker produces server-compatible archives, including large files'
       do { bytes.push((value & 127) | (value >= 128 ? 128 : 0)); value = Math.floor(value / 128); } while (value);
       return Buffer.from(bytes);
     };
-    for (const [method,params,payload] of [[29,Buffer.from([5]),ppmHighEncode(unicode,5)],[30,Buffer.alloc(0),mixedContextEncode(unicode)]]) {
+    for (const [method,params,payload] of [[29,Buffer.from([5]),ppmHighEncode(unicode,5)],[30,Buffer.alloc(0),mixedContextEncode(unicode)],[35,Buffer.from([1]),lzRangeEncode(unicode,codec.lzssEncode(unicode,32,262144),1)],[36,Buffer.alloc(0),calibratedContextEncode(unicode)]]) {
       const bytes = Buffer.concat([Buffer.from([0xef,method]),varint(unicode.length),createHash('sha256').update(unicode).digest().subarray(0,4),varint(params.length),params,payload]);
       assert.deepEqual(callWorker('decompress', bytes), unicode);
     }
+    const hexInput=Buffer.from('identifier=0123456789abcdef0123456789abcdef; city=Москва\r\n'.repeat(100));
+    const packed=hexPack(hexInput), params=varint(packed.length), payload=calibratedContextEncode(packed);
+    const hexArchive=Buffer.concat([Buffer.from([0xef,37]),varint(hexInput.length),createHash('sha256').update(hexInput).digest().subarray(0,4),varint(params.length),params,payload]);
+    assert.deepEqual(callWorker('decompress',hexArchive),hexInput);
+    assert.deepEqual(callWorker('compress',hexInput),compress(hexInput));
 
     const corrupt = compress(Buffer.from('checksum verification'));
     corrupt[1] ^= 1;

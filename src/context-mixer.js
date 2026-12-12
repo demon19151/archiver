@@ -1,13 +1,15 @@
 // Bounded-memory context prediction for arbitrary bytes. Tables learn from the
 // input only; no external dictionary or platform compression is used.
-function process(input, outputSize, decoding, budget = Infinity) {
+function process(input, outputSize, decoding, budget = Infinity, calibrated = false) {
   const tableSize = 1 << 18;
-  const counts = new Uint32Array(256 + 65536 + 5 * tableSize);
+  const counts = new Uint32Array(256 + 65536 + (calibrated ? 6 : 5) * tableSize);
+  const sse = calibrated ? new Uint16Array(256 * 33) : null;
+  if (sse) for (let i=0;i<sse.length;i++) sse[i]=Math.max(1,Math.min(4095,(i%33)*128));
   const matches = new Int32Array(1 << 18);
   matches.fill(-1);
   const result = decoding ? Buffer.alloc(outputSize) : [];
   const source = decoding ? result : input;
-  let h1 = 0, h2 = 0, hash = 0, word = 0;
+  let h1 = 0, h2 = 0, hash = 0, word = 0, normalized = 0;
   let match = -1, matchLength = 0;
   let low = 0, high = 0xffffffff, code = 0, pending = 0;
   let position = 0, byte = 0, bits = 0;
@@ -21,9 +23,9 @@ function process(input, outputSize, decoding, budget = Infinity) {
     return (input[position >>> 3] >>> (7 - (position++ & 7))) & 1;
   };
   if (decoding) for (let bit = 0; bit < 32; bit++) code = code * 2 + get();
-  const indices = new Uint32Array(7);
-  const keys = new Uint32Array(5);
-  const depths = [2, 3, 4, 6, 1];
+  const indices = new Uint32Array(calibrated ? 8 : 7);
+  const keys = new Uint32Array(calibrated ? 6 : 5);
+  const depths = [2, 3, 4, 6, 1, 1];
   for (let at = 0; at < outputSize; at++) {
     if (!decoding && result.length >= budget) return null;
     // A rolling hash locates an earlier suffix. Verify bytes before trusting
@@ -44,6 +46,7 @@ function process(input, outputSize, decoding, budget = Infinity) {
     keys[2] = Math.imul(h1, 0xc2b2ae35);
     keys[3] = Math.imul(h1, 0x27d4eb2d) ^ Math.imul(h2 & 65535, 0x165667b1);
     keys[4] = Math.imul(word, 0x9e3779b1);
+    if (calibrated) keys[5] = Math.imul(normalized,0x165667b1);
     let node = 1, value = 0;
     for (let shift = 7; shift >= 0; shift--) {
       indices[0] = node;
@@ -71,8 +74,20 @@ function process(input, outputSize, decoding, budget = Infinity) {
         }
       }
       probability = Math.max(1, Math.min(4095, probability));
+      let si=0;
+      if (sse) {
+        const bin=Math.min(31,probability>>>7), fraction=probability-bin*128;
+        si=node*33+bin;
+        const adjusted=Math.floor((sse[si]*(128-fraction)+sse[si+1]*fraction)/128);
+        probability=Math.max(1,Math.min(4095,Math.floor((probability+adjusted)/2)));
+      }
       const split = low + Math.floor((high - low + 1) * probability / 4096);
       const bit = decoding ? Number(code >= split) : (input[at] >>> shift) & 1;
+      if (sse) {
+        const target=bit?0:4095;
+        sse[si]+=Math.floor((target-sse[si])/16);
+        sse[si+1]+=Math.floor((target-sse[si+1])/16);
+      }
       if (bit) low = split; else high = split - 1;
       for (let level = 0; level < indices.length; level++) {
         if (level === 1 && !at) continue;
@@ -106,6 +121,7 @@ function process(input, outputSize, decoding, budget = Infinity) {
     hash = (Math.imul(h1, 0x1e35a7bd) ^ Math.imul(h2 & 65535, 0x9e3779b1)) >>> 0;
     const letter = (value >= 65 && value <= 90) || (value >= 97 && value <= 122) || value >= 128;
     word = letter ? (Math.imul(word, 263) + value + 1) >>> 0 : 0;
+    if (calibrated) normalized=((normalized<<8)|(value>=48&&value<=57?48:value>=65&&value<=90?value+32:value))>>>0;
   }
   if (!decoding) {
     pending++; emit(low < 0x40000000 ? 0 : 1);
@@ -122,5 +138,15 @@ export function mixedContextEncode(input, budget = Infinity) {
 export function mixedContextDecode(input, outputSize) {
   const output = process(input, outputSize, true);
   if (!mixedContextEncode(output).equals(input)) throw new Error('Invalid mixed context termination');
+  return output;
+}
+
+export function calibratedContextEncode(input, budget=Infinity) {
+  return process(input,input.length,false,budget,true);
+}
+
+export function calibratedContextDecode(input,outputSize) {
+  const output=process(input,outputSize,true,Infinity,true);
+  if (!calibratedContextEncode(output).equals(input)) throw new Error('Invalid calibrated context termination');
   return output;
 }
