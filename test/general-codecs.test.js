@@ -167,14 +167,20 @@ test('context candidate byte budget stops losing encodes without changing succes
   assert.deepEqual(contextEncode(input,2,128,data.length+1),data);
 });
 
-test('suffix-group phrase search preserves the previous dictionary and bitstream', () => {
+test('suffix-group phrase search preserves the historical dictionary while block coding evolves', () => {
   const cases = [
-    [generalityFixtures().find(([name])=>name==='short-prose')[1], '02d622517a6176165686f93b4ccd6de5e39a078ab4f05dd45c7d4e1961252f7c'],
-    [Buffer.from('abcabcabc abcabcabc abcx '.repeat(20)), '6a1050253b6c3a354a6ea44a1e44c68bbab78002981fb3909bb19702bc275f8e']
+    [generalityFixtures().find(([name])=>name==='short-prose')[1], '9c9cd7ea3204e5b737c1ec13ea549d7901753760863565d7e8bceececa95a4b8'],
+    [Buffer.from('abcabcabc abcabcabc abcx '.repeat(20)), '382c9a9e1e9e60fcbc8804ebe1ad33dac38fccb92826a27076f01e37f21d6978']
   ];
   for (const [input,expected] of cases) {
     const payload = codec.phraseDictionaryEncode(input);
-    assert.equal(createHash('sha256').update(payload).digest('hex'),expected);
+    let position=0;
+    const read=()=>{let value=0,shift=0,byte;do{byte=payload[position++];value+=(byte&127)*2**shift;shift+=7;}while(byte&128);return value;};
+    const count=read();
+    for(let i=0;i<count;i++){const length=read();position+=length;}
+    // Hashes taken from 6478b51. The new BWT mode may change the compressed
+    // token suffix, but the phrase search must keep the same dictionary.
+    assert.equal(createHash('sha256').update(payload.subarray(0,position)).digest('hex'),expected);
     assert.deepEqual(decompress(archive(23,input,Buffer.alloc(0),payload)),input);
   }
 });

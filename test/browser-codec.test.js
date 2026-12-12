@@ -16,6 +16,9 @@ import { mixedContextEncode, calibratedContextEncode } from '../src/context-mixe
 import { lzRangeEncode } from '../src/lz-range.js';
 import { hexPack } from '../src/hex-transform.js';
 import { _testInternals as codec } from '../src/codec.js';
+import { splitHexLanes } from '../src/hex-lanes.js';
+import { splitDelimited } from '../src/delimited-lanes.js';
+import { representationFixtures } from '../fixtures/representations.js';
 import { createHash } from 'node:crypto';
 
 test('browser worker produces server-compatible archives, including large files', async () => {
@@ -77,6 +80,20 @@ test('browser worker produces server-compatible archives, including large files'
     const hexArchive=Buffer.concat([Buffer.from([0xef,37]),varint(hexInput.length),createHash('sha256').update(hexInput).digest().subarray(0,4),varint(params.length),params,payload]);
     assert.deepEqual(callWorker('decompress',hexArchive),hexInput);
     assert.deepEqual(callWorker('compress',hexInput),compress(hexInput));
+    const laneInput=representationFixtures()[0][1],lanes=splitHexLanes(laneInput),streams=[lanes.text,lanes.binary,lanes.map].map(compress);
+    const laneParams=Buffer.concat([varint(lanes.count),...streams.map(s=>varint(s.length))]);
+    const laneArchive=Buffer.concat([Buffer.from([239,38]),varint(laneInput.length),createHash('sha256').update(laneInput).digest().subarray(0,4),varint(laneParams.length),laneParams,...streams]);
+    assert.deepEqual(callWorker('decompress',laneArchive),laneInput);
+    assert.deepEqual(callWorker('compress',laneInput),compress(laneInput));
+    const blockInput=Buffer.from('prefix ranks and repeated symbols 0123456789 '.repeat(100));
+    const sorted=codec.bwtEncode(blockInput),ranks=codec.mtfBinaryEncode(sorted.data),encoded=codec.arithmeticEncode(ranks,9,true,Infinity,true);
+    const block=Buffer.concat([varint(16384),varint(1),Buffer.from([6]),varint(blockInput.length),varint(sorted.primary),varint(ranks.length),varint(encoded.length),encoded]);
+    const blockArchive=Buffer.concat([Buffer.from([0xfd]),varint(blockInput.length),createHash('sha256').update(blockInput).digest().subarray(0,4),block]);
+    assert.deepEqual(callWorker('decompress',blockArchive),blockInput);
+    const tableInput=Buffer.from('id,text,value\r\n'+Array.from({length:30},(_,i)=>`${i},"hello, world ${i%3}",00${i}\r\n`).join('')+'"tail');
+    const table=splitDelimited(tableInput),tablePayload=compress(table.raw),tableParams=Buffer.concat([varint(table.rows),varint(table.width),varint(table.raw.length)]);
+    const tableArchive=Buffer.concat([Buffer.from([239,39]),varint(tableInput.length),createHash('sha256').update(tableInput).digest().subarray(0,4),varint(tableParams.length),tableParams,tablePayload]);
+    assert.deepEqual(callWorker('decompress',tableArchive),tableInput);
 
     const corrupt = compress(Buffer.from('checksum verification'));
     corrupt[1] ^= 1;

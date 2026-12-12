@@ -3,7 +3,6 @@
 function processPpm(input, outputSize, order, decoding, modern = false, budget = Infinity) {
   if (!(modern ? [4, 5] : [1, 2, 3]).includes(order)) throw new Error('Invalid PPM order');
   const models = Array.from({ length: order + 1 }, () => new Map());
-  const moduli = Array.from({ length: order + 1 }, (_, level) => 2 ** (level * 8));
   const keys = new Float64Array(order + 1);
   const excluded = new Uint8Array(256);
   const output = decoding ? new Uint8Array(outputSize) : [];
@@ -42,18 +41,51 @@ function processPpm(input, outputSize, order, decoding, modern = false, budget =
     excluded.fill(0);
     let symbol = decoding ? -1 : input[at];
     let found = false, foundLevel = 0;
+    let hasExclusions = false;
+    let excludedCount=0,excludedBefore=0;
     const depth = Math.min(order, at);
-    for (let level = 1; level <= depth; level++) keys[level] = history % moduli[level];
+    if(depth>=1)keys[1]=history&255;
+    if(depth>=2)keys[2]=history&65535;
+    if(depth>=3)keys[3]=history&0xffffff;
+    if(depth>=4)keys[4]=history>>>0;
+    if(depth>=5)keys[5]=history;
     for (let level = depth; level >= 0; level--) {
       const key = keys[level];
       const model = models[level].get(key);
       if (!model) continue;
       const { symbols, frequencies } = model;
-      let total = 0, escape = 0;
+      if(!hasExclusions){
+        const total=modern?model.total*2-symbols.length:model.total,escape=symbols.length;
+        const scaled=decoding?target(total+escape):-1;
+        let cumulative=0;
+        for(let index=0;index<symbols.length;index++){
+          const weight=modern?frequencies[index]*2-1:frequencies[index];
+          if(decoding?scaled<cumulative+weight:symbols[index]===symbol){
+            interval(cumulative,weight,total+escape);symbol=symbols[index];found=true;foundLevel=level;break;
+          }
+          cumulative+=weight;
+        }
+        if(found)break;
+        interval(total,escape,total+escape);
+        for(const value of symbols){excluded[value]=1;excludedCount++;if(!decoding&&value<symbol)excludedBefore++;}
+        hasExclusions=true;continue;
+      }
+      let total = 0, escape = 0, hit = -1, hitStart = 0, hitWeight = 0;
       for (let index = 0; index < symbols.length; index++) {
-        if (!excluded[symbols[index]]) { total += modern ? frequencies[index] * 2 - 1 : frequencies[index]; escape++; }
+        const value=symbols[index];
+        if (!excluded[value]) {
+          const weight=modern ? frequencies[index]*2-1 : frequencies[index];
+          if(!decoding && value===symbol){hit=index;hitStart=total;hitWeight=weight;}
+          total+=weight;escape++;
+        }
       }
       if (!escape) continue;
+      if(!decoding){
+        if(hit>=0){interval(hitStart,hitWeight,total+escape);found=true;foundLevel=level;break;}
+        interval(total,escape,total+escape);
+        for(const value of symbols)if(!excluded[value]){excluded[value]=1;excludedCount++;if(value<symbol)excludedBefore++;}
+        continue;
+      }
       const scaled = decoding ? target(total + escape) : -1;
       let cumulative = 0;
       for (let index = 0; index < symbols.length; index++) {
@@ -71,14 +103,18 @@ function processPpm(input, outputSize, order, decoding, modern = false, budget =
       }
       if (found) break;
       interval(total, escape, total + escape);
-      for (const value of symbols) excluded[value] = 1;
+      for (const value of symbols) if(!excluded[value]){excluded[value]=1;excludedCount++;}
     }
     if (!found) {
-      let total = 0, rank = 0;
-      for (let value = 0; value < 256; value++) if (!excluded[value]) total++;
+      const total=256-excludedCount;
+      let rank=decoding?0:symbol-excludedBefore;
       if (!total) throw new Error('Invalid PPM escape');
+      if(!decoding){
+        if(excluded[symbol])throw new Error('Invalid PPM escape symbol');
+        interval(rank,1,total);found=true;
+      }
       const scaled = decoding ? target(total) : -1;
-      for (let value = 0; value < 256; value++) {
+      for (let value = 0; decoding && value < 256; value++) {
         if (excluded[value]) continue;
         if (decoding ? rank === scaled : value === symbol) {
           interval(rank, 1, total);
@@ -99,18 +135,23 @@ function processPpm(input, outputSize, order, decoding, modern = false, budget =
       let model = models[level].get(key);
       if (!model) {
         if (modern && models[level].size >= 65536) continue;
-        model = { symbols: [], frequencies: [] }; models[level].set(key, model);
+        model = { symbols: [], frequencies: [], total: 0 }; models[level].set(key, model);
       }
       const { symbols, frequencies } = model;
       let index = symbols.indexOf(symbol);
       if (index < 0) { index = symbols.length; symbols.push(symbol); frequencies.push(0); }
       frequencies[index]++;
+      model.total++;
       // Bound counters while keeping rare symbols available for exclusion.
       if (frequencies[index] >= 1024) {
-        for (let index = 0; index < frequencies.length; index++) frequencies[index] = (frequencies[index] + 1) >>> 1;
+        model.total=0;
+        for (let index = 0; index < frequencies.length; index++) {
+          frequencies[index] = (frequencies[index] + 1) >>> 1;
+          model.total+=frequencies[index];
+        }
       }
     }
-    history = (history % (modern ? 2 ** 32 : 65536)) * 256 + symbol;
+    history = (modern ? history>>>0 : history&65535) * 256 + symbol;
   }
   if (!decoding) {
     pending++; emit(low < 0x40000000 ? 0 : 1);

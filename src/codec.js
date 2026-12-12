@@ -4,6 +4,8 @@ import { contextEncode, contextDecode } from './context-model.js';
 import { mixedContextEncode, mixedContextDecode, calibratedContextEncode, calibratedContextDecode } from './context-mixer.js';
 import { lzRangeEncode, lzRangeDecode } from './lz-range.js';
 import { hexPack, hexUnpack } from './hex-transform.js';
+import { splitHexLanes, joinHexLanes } from './hex-lanes.js';
+import { splitDelimited, joinDelimited } from './delimited-lanes.js';
 import { wavLayout, pcmRiceEncode, pcmRiceDecode } from './pcm-rice.js';
 
 export const MAX_ORIGINAL_SIZE = 128 * 1024 * 1024;
@@ -1101,7 +1103,11 @@ function chooseRecordStride(input) {
     const gains = alignedSamples.map(sample => {
       const start = sample.byteOffset;
       if (!originalEntropies.has(start)) originalEntropies.set(start, entropy(sample));
-      return originalEntropies.get(start) - entropy(deltaStride(sample, stride));
+      const counts=new Uint32Array(256);
+      const prefix=Math.min(stride,sample.length);
+      for(let at=0;at<prefix;at++)counts[sample[at]]++;
+      for(let at=prefix;at<sample.length;at++)counts[(sample[at]-sample[at-stride])&255]++;
+      return originalEntropies.get(start) - entropyFromCounts(counts,sample.length);
     });
     gains.sort((a, b) => a - b);
     const stableGain = gains[0];
@@ -2482,23 +2488,29 @@ function arithmeticContext(symbol, contextual) {
 
 // Integer 32-bit arithmetic intervals, 12-bit adaptive binary probabilities.
 // Products stay below 2^44 and are exact JavaScript integers. No platform codec.
-function arithmeticEncode(symbols, width, contextual, budget = Infinity) {
+function arithmeticEncode(symbols, width, contextual, budget = Infinity, compactRanks = false) {
   const probabilities = new Uint16Array(10 * 1024);
   probabilities.fill(2048);
-  const output = [];
+  // Grow when necessary: a long underflow run can flush many pending bits at
+  // once, so a fixed budget+padding allocation would not be a safe bound.
+  let output = Buffer.alloc(Math.min(symbols.length+64,Number.isFinite(budget)?Math.max(0,budget)+64:Infinity));
+  let written=0;
+  const reserve=()=>{if(written+8>output.length){const grown=Buffer.alloc(output.length*2+64);output.copy(grown);output=grown;}};
   let low = 0, high = 0xffffffff, pending = 0, context = 0;
   let byte = 0, bits = 0;
   const put = bit => {
     byte = (byte << 1) | bit;
-    if (++bits === 8) { output.push(byte); byte = 0; bits = 0; }
+    if (++bits === 8) { reserve();output[written++]=byte; byte = 0; bits = 0; }
   };
   const emit = bit => { put(bit); while (pending) { put(bit ^ 1); pending--; } };
   for (const symbol of symbols) {
     let node = 1;
-    for (let shift = width - 1; shift >= 0; shift--) {
+    const value = compactRanks ? (symbol < 4 ? symbol : 256 + symbol - 4) : symbol;
+    const bitWidth = compactRanks && symbol < 4 ? 3 : width;
+    for (let shift = bitWidth - 1; shift >= 0; shift--) {
       const index = context * 1024 + node;
       const probability = probabilities[index];
-      const bit = (symbol >>> shift) & 1;
+      const bit = (value >>> shift) & 1;
       const split = low + Math.floor((high - low + 1) * probability / 4096);
       if (bit) low = split; else high = split - 1;
       probabilities[index] = bit ? probability - (probability >>> 4) : probability + ((4096 - probability) >>> 4);
@@ -2511,17 +2523,18 @@ function arithmeticEncode(symbols, width, contextual, budget = Infinity) {
       }
       node = node * 2 + bit;
     }
-    context = arithmeticContext(symbol, contextual);
-    if (output.length >= budget) return null;
+    context = compactRanks ? Math.min(4,symbol) : arithmeticContext(symbol, contextual);
+    if (written >= budget) return null;
   }
   pending++; emit(low < 0x40000000 ? 0 : 1);
-  if (bits) output.push(byte << (8 - bits));
+  reserve();
+  if (bits) output[written++]=byte << (8 - bits);
   // Explicit lookahead, never silently synthesize missing input bits.
-  output.push(0, 0, 0, 0);
-  return Buffer.from(output);
+  written+=4;
+  return output.subarray(0,written);
 }
 
-function arithmeticDecode(data, count, width, contextual) {
+function arithmeticDecode(data, count, width, contextual, compactRanks = false) {
   const probabilities = new Uint16Array(10 * 1024);
   probabilities.fill(2048);
   const output = new Uint16Array(count);
@@ -2551,13 +2564,15 @@ function arithmeticDecode(data, count, width, contextual) {
       }
       node = node * 2 + bit;
       symbol = symbol * 2 + bit;
+      if(compactRanks && shift===width-3 && symbol<4)break;
     }
+    if(compactRanks && node>=512)symbol=symbol-256+4;
     if (symbol > 256) fail('invalid_archive', 'Некорректный арифметический символ');
     output[i] = symbol;
-    context = arithmeticContext(symbol, contextual);
+    context = compactRanks ? Math.min(4,symbol) : arithmeticContext(symbol, contextual);
   }
   // Canonical termination also rejects trailing bytes and altered lookahead.
-  if (!arithmeticEncode(output, width, contextual).equals(data)) fail('invalid_archive', 'Некорректное завершение арифметического потока');
+  if (!arithmeticEncode(output, width, contextual, Infinity, compactRanks).equals(data)) fail('invalid_archive', 'Некорректное завершение арифметического потока');
   return output;
 }
 
@@ -2608,11 +2623,11 @@ function contextBlocksEncode(input, blockSize = CONTEXT_BLOCK_SIZE, adaptive = f
     }
     if (adaptive) {
       const binary = streams.binary;
-      const modes = [3, 4, 5];
+      const modes = [3, 4, 5, 6];
       for (const mode of modes) {
         const symbols = mode === 3 ? runs : binary;
         const headerBytes = 1 + writeVarUint(block.length).length + writeVarUint(bwt.primary).length + writeVarUint(symbols.length).length;
-        const data = arithmeticEncode(symbols, mode === 3 ? 8 : 9, mode !== 5, Math.min(chosen.length,budget-total)-headerBytes-1);
+        const data = arithmeticEncode(symbols, mode === 3 ? 8 : 9, mode !== 5, Math.min(chosen.length,budget-total)-headerBytes-1, mode === 6);
         if (!data) continue;
         const compressed = Buffer.concat([
           Buffer.from([mode]), Buffer.from(writeVarUint(block.length)),
@@ -2667,14 +2682,14 @@ function contextBlocksDecode(payload, outputSize) {
       const runs = decodeHuffman(payload.subarray(state.position, state.position + dataLength), huffman.lengths, huffman.decodedSize);
       state.position += dataLength;
       bwtDecode(mtfRunsDecode(runs, length), primary).copy(output, written);
-    } else if (mode >= 3 && mode <= 5) {
+    } else if (mode >= 3 && mode <= 6) {
       const primary = readVarUint(payload, state);
       const symbols = readVarUint(payload, state);
       const dataLength = readVarUint(payload, state);
       if (primary >= length || !symbols || symbols > length * 2 + 8 || dataLength < 5 || dataLength > payload.length - state.position) fail('invalid_archive', 'Некорректный арифметический блок BWT');
       const data = payload.subarray(state.position, state.position + dataLength);
       state.position += dataLength;
-      const ranks = arithmeticDecode(data, symbols, mode === 3 ? 8 : 9, mode !== 5);
+      const ranks = arithmeticDecode(data, symbols, mode === 3 ? 8 : 9, mode !== 5, mode === 6);
       const sorted = mode === 3 ? mtfRunsDecode(ranks, length) : mtfBinaryDecode(ranks, length);
       bwtDecode(sorted, primary).copy(output, written);
     } else {
@@ -2991,7 +3006,7 @@ export function compress(inputData) {
   return compressInternal(inputData, true);
 }
 
-function compressInternal(inputData, allowPdf, allowSegments = true) {
+function compressInternal(inputData, allowPdf, allowSegments = true, allowRepresentations = true) {
   const input = Buffer.isBuffer(inputData) ? inputData : Buffer.from(inputData);
   if (input.length > MAX_ORIGINAL_SIZE) fail('input_too_large', 'Файл превышает допустимый размер', 413);
   // The empty archive has a dedicated one-byte representation. Zero bytes
@@ -3077,9 +3092,15 @@ function compressInternal(inputData, allowPdf, allowSegments = true) {
     const total = encodedSize(33, params, candidate.payload);
     if (total < best.total) best = { method: 33, params, payload: candidate.payload, total };
   };
+  let cachedWideSeed, cachedWideParsed;
+  const wideSeed = () => cachedWideSeed ??= lzssEncode(input,24,TOKEN_WINDOW_SIZE);
+  const wideParsed = seed => {
+    if(seed===cachedWideSeed)return cachedWideParsed ??= costLzEncode(input,seed,true);
+    return costLzEncode(input,seed,true);
+  };
   const considerRangeLz = seed => {
     if (audio || input.length<4096 || input.length>1024*1024 || best.total<input.length*0.2) return;
-    const parsed=costLzEncode(input,seed,true);
+    const parsed=wideParsed(seed);
     for(const mode of [0,1]) {
       const params=Buffer.from([mode]);
       for(const stream of parsed?[seed,parsed]:[seed]) {
@@ -3211,7 +3232,7 @@ function compressInternal(inputData, allowPdf, allowSegments = true) {
   // compete with the current winner; the archive stores the distance mode
   // explicitly. The extra pass is capped at 2 MiB to keep larger inputs fast.
   if (input.length > 2 * WINDOW_SIZE && input.length <= 2 * 1024 * 1024) {
-    const wideLz = lzssEncode(input, Math.max(searchLimit, 24), TOKEN_WINDOW_SIZE);
+    const wideLz = Math.max(searchLimit,24)===24 ? wideSeed() : lzssEncode(input,Math.max(searchLimit,24),TOKEN_WINDOW_SIZE);
     considerTokenLz(wideLz, true);
   }
 
@@ -3424,8 +3445,8 @@ function compressInternal(inputData, allowPdf, allowSegments = true) {
   }
   if (allowSegments && input.length >= 4096 && input.length <= 1024 * 1024 && [0,8,9,26].includes(best.method)) {
     for (const wide of input.length > WINDOW_SIZE ? [false,true] : [false]) {
-      const seed = lzssEncode(input, 24, wide ? TOKEN_WINDOW_SIZE : WINDOW_SIZE);
-      const parsed = costLzEncode(input, seed, wide);
+      const seed = wide ? wideSeed() : lzssEncode(input,24,WINDOW_SIZE);
+      const parsed = wide ? wideParsed(seed) : costLzEncode(input,seed,false);
       if (!parsed) continue;
       const candidate = groupedLzEncode(input, parsed, wide);
       if (!candidate) continue;
@@ -3434,7 +3455,7 @@ function compressInternal(inputData, allowPdf, allowSegments = true) {
     }
   }
   if(allowSegments && input.length>=4096 && input.length<=1024*1024 && best.total>=input.length*0.2 && !audio){
-    considerRangeLz(lzssEncode(input,24,TOKEN_WINDOW_SIZE));
+    considerRangeLz(wideSeed());
   }
   // Mixed files may contain text, noise and padding in separate regions. Only
   // run local encoders when full-file windows actually differ in entropy.
@@ -3458,6 +3479,26 @@ function compressInternal(inputData, allowPdf, allowSegments = true) {
         const total = encodedSize(31, params, payload);
         if (total < best.total) best = { method: 31, params, payload, total };
       }
+    }
+  }
+  // Compare representations after the original candidate search: a smaller
+  // intermediate result must not alter its early-exit or model-selection gates.
+  if(allowRepresentations && input.length>=4096 && input.length<=2*1024*1024){
+    const lanes=splitHexLanes(input);
+    if(lanes){
+      const streams=[lanes.text,lanes.binary,lanes.map].map(bytes=>compressInternal(bytes,false,false,false));
+      const params=Buffer.from([lanes.count,...streams.map(x=>x.length)].flatMap(writeVarUint));
+      const payload=Buffer.concat(streams),total=encodedSize(38,params,payload);
+      if(total<best.total)best={method:38,params,payload,total};
+    }
+  }
+  if(allowRepresentations && input.length>=4096 && input.length<=1024*1024 && looksLikeCsv(input)){
+    const table=splitDelimited(input);
+    if(table){
+      const payload=compressInternal(table.raw,false,false,false);
+      const params=Buffer.from([table.rows,table.width,table.raw.length].flatMap(writeVarUint));
+      const total=encodedSize(39,params,payload);
+      if(total<best.total)best={method:39,params,payload,total};
     }
   }
   return createArchive(best.method, input, best.params, best.payload, checksum);
@@ -3766,6 +3807,28 @@ export function decompress(archiveData) {
       restored.copy(output, start);
     }
     if (state.position !== header.payload.length) fail('invalid_archive', 'Лишние данные блочного архива');
+  } else if (header.method === 39) {
+    if(header.originalSize>1024*1024)fail('invalid_archive','Слишком большая таблица');
+    const state={position:0},rows=readVarUint(header.params,state),width=readVarUint(header.params,state),size=readVarUint(header.params,state);
+    if(state.position!==header.params.length||size>header.originalSize*2||!header.payload.length)fail('invalid_archive','Некорректный размер таблицы');
+    if(header.payload.length>2){const inner=readHeader(header.payload);if([25,31,38,39].includes(inner.method)||inner.originalSize!==size)fail('invalid_archive','Некорректная вложенная таблица');}
+    try{output=joinDelimited(decompress(header.payload),rows,width,header.originalSize);}
+    catch{fail('invalid_archive','Некорректный поток таблицы');}
+  } else if (header.method === 38) {
+    if(header.originalSize>2*1024*1024)fail('invalid_archive','Слишком большой hex-поток');
+    const state={position:0},count=readVarUint(header.params,state),streams=[];
+    if(!count||count>header.originalSize/32)fail('invalid_archive','Некорректное число hex-полос');
+    let position=0;
+    for(let n=0;n<3;n++){
+      const length=readVarUint(header.params,state);
+      if(!length||length>header.payload.length-position)fail('invalid_archive','Обрезанные hex-полосы');
+      const bytes=header.payload.subarray(position,position+length);
+      if(bytes.length>2){const inner=readHeader(bytes);if([25,31,38,39].includes(inner.method)||inner.originalSize>header.originalSize*2)fail('invalid_archive','Некорректные вложенные hex-полосы');}
+      streams.push(decompress(bytes));position+=length;
+    }
+    if(state.position!==header.params.length||position!==header.payload.length)fail('invalid_archive','Лишние hex-данные');
+    try{output=joinHexLanes(streams[0],streams[1],streams[2],count,header.originalSize);}
+    catch{fail('invalid_archive','Некорректная карта hex-полос');}
   } else if (header.method === 35) {
     if(header.originalSize>1024*1024||header.params.length!==1||header.params[0]>1)fail('invalid_archive','Некорректные параметры арифметического LZ');
     try{output=lzRangeDecode(header.payload,header.originalSize,header.params[0]);}
@@ -3842,7 +3905,7 @@ export const formatInfo = {
   version: VERSION,
   headerSize: 5,
   storeHeaderSize: 5,
-  methods: { 0: 'store', 1: 'lzss+huffman', 2: 'huffman', 3: 'delta+lzss+huffman', 4: 'rle', 5: 'repeat', 6: 'transform+lzss+huffman', 7: 'record-context+bwt', 8: 'lz-token+huffman', 9: 'lzss', 10: 'mixed-rle', 11: 'compact-huffman', 12: 'small-lz', 13: 'bwt+mtf+huffman', 14: 'word-dictionary', 15: 'word-delta+bwt', 16: 'pcm16-delta+lzss+huffman', 18: 'pcm16-predictor+bwt', 19: 'csv-columns+bwt', 20: 'text-tokens+bwt', 21: 'json-table+bwt', 22: 'csv-typed-columns+bwt', 23: 'phrase-dictionary+bwt', 24: 'ads-txt+bwt', 25: 'pdf-ascii85+inner', 26: 'grouped-lz+huffman', 27: 'ppm', 28: 'byte-context', 29: 'ppm-high', 30: 'mixed-context', 31: 'segmented', 32: 'pcm-predictor+rice', 33: 'transform+grouped-lz', 34: 'packed-text+bwt', 35: 'lz+arithmetic', 36: 'calibrated-context', 37: 'hex+calibrated-context' }
+  methods: { 0: 'store', 1: 'lzss+huffman', 2: 'huffman', 3: 'delta+lzss+huffman', 4: 'rle', 5: 'repeat', 6: 'transform+lzss+huffman', 7: 'record-context+bwt', 8: 'lz-token+huffman', 9: 'lzss', 10: 'mixed-rle', 11: 'compact-huffman', 12: 'small-lz', 13: 'bwt+mtf+huffman', 14: 'word-dictionary', 15: 'word-delta+bwt', 16: 'pcm16-delta+lzss+huffman', 18: 'pcm16-predictor+bwt', 19: 'csv-columns+bwt', 20: 'text-tokens+bwt', 21: 'json-table+bwt', 22: 'csv-typed-columns+bwt', 23: 'phrase-dictionary+bwt', 24: 'ads-txt+bwt', 25: 'pdf-ascii85+inner', 26: 'grouped-lz+huffman', 27: 'ppm', 28: 'byte-context', 29: 'ppm-high', 30: 'mixed-context', 31: 'segmented', 32: 'pcm-predictor+rice', 33: 'transform+grouped-lz', 34: 'packed-text+bwt', 35: 'lz+arithmetic', 36: 'calibrated-context', 37: 'hex+calibrated-context', 38: 'hex-lanes+inner', 39: 'delimited-lanes+inner' }
 };
 
 export const _testInternals = { packedTextEncode, csvColumnTransform, mtfStreams, costLzEncode, groupedLzEncode, groupedLzDecode, lzssEncode, lzssDecode, smallLzEncode, smallLzDecode, wordDictionaryEncode, textTokenEncode, phraseDictionaryEncode, adsTxtEncode, csvTypedTransform, bwtEncode, bwtDecode, mtfRunsEncode, mtfRunsDecode, mtfBinaryEncode, mtfBinaryDecode, arithmeticEncode, arithmeticDecode, contextBlocksEncode, contextBlocksDecode, numericTransform, transposeBytes, untransposeBytes, chooseTransposeParameters, buildHuffman, decodeHuffman, lzTokenHuffmanEncode, lzTokenHuffmanDecode, chooseRecordStride, pdfAscii85Transform, pdfAscii85Restore };
