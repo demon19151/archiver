@@ -89,9 +89,11 @@ function lzssEncode(input, searchLimit = 48, windowSize = WINDOW_SIZE) {
         let examined = 0;
         const limit = Math.min(MAX_MATCH, n - position);
         while (candidate >= 0 && position - candidate <= windowSize && examined < searchLimit) {
-          const max = Math.min(limit, n - candidate);
+          const max = limit;
           let length = 0;
-          while (length < max && input[candidate + length] === input[position + length]) length++;
+          if (input[candidate + bestLength] === input[position + bestLength]) {
+            while (length < max && input[candidate + length] === input[position + length]) length++;
+          }
           if (length >= 3 && length > bestLength) {
             bestLength = length;
             bestDistance = position - candidate;
@@ -115,9 +117,11 @@ function lzssEncode(input, searchLimit = 48, windowSize = WINDOW_SIZE) {
         const limitNext = Math.min(MAX_MATCH, n - position - 1);
         let nextBestLength = 0;
         while (candidateNext >= 0 && position + 1 - candidateNext <= windowSize && examinedNext < Math.min(searchLimit, 32)) {
-          const maxNext = Math.min(limitNext, n - candidateNext);
+          const maxNext = limitNext;
           let lenNext = 0;
-          while (lenNext < maxNext && input[candidateNext + lenNext] === input[position + 1 + lenNext]) lenNext++;
+          if (input[candidateNext + nextBestLength] === input[position + 1 + nextBestLength]) {
+            while (lenNext < maxNext && input[candidateNext + lenNext] === input[position + 1 + lenNext]) lenNext++;
+          }
           if (lenNext >= 3 && lenNext > nextBestLength) {
             nextBestLength = lenNext;
             if (lenNext === limitNext) break;
@@ -212,9 +216,8 @@ function buildHuffman(input) {
     while (remaining) {
       const take = Math.min(8 - pendingBits, remaining);
       const shift = remaining - take;
-      const divisor = 2 ** shift;
-      const part = Math.floor(symbolCode / divisor) % (2 ** take);
-      pending = pending * (2 ** take) + part;
+      const part = (symbolCode >>> shift) & ((1 << take) - 1);
+      pending = (pending << take) | part;
       pendingBits += take;
       remaining -= take;
       if (pendingBits === 8) {
@@ -542,7 +545,7 @@ function lzTokenHuffmanEncode(input, lzStream, wideDistance = false) {
       const offset = bitPosition & 7;
       const take = Math.min(8 - offset, count);
       const shift = count - take;
-      const part = Math.floor(value / (2 ** shift)) % (2 ** take);
+      const part = (value >>> shift) & ((1 << take) - 1);
       bitstream[bitPosition >>> 3] |= part << (8 - offset - take);
       bitPosition += take;
       count -= take;
@@ -596,7 +599,7 @@ function lzTokenHuffmanEncode(input, lzStream, wideDistance = false) {
           const offset = staticBitPos & 7;
           const take = Math.min(8 - offset, count);
           const shift = count - take;
-          const part = Math.floor(value / (2 ** shift)) % (2 ** take);
+          const part = (value >>> shift) & ((1 << take) - 1);
           staticStream[staticBitPos >>> 3] |= part << (8 - offset - take);
           staticBitPos += take;
           count -= take;
@@ -811,8 +814,10 @@ function groupedLzEncode(input, stream, wide = false) {
   const payload = Buffer.alloc(Math.ceil(best.totalBits / 8));
   let position = 0;
   const write = (value, count) => {
-    for (let shift = count - 1; shift >= 0; shift--, position++) {
-      payload[position >>> 3] |= ((value >>> shift) & 1) << (7 - (position & 7));
+    while (count) {
+      const offset = position & 7, take = Math.min(8 - offset, count);
+      payload[position >>> 3] |= ((value >>> (count - take)) & ((1 << take) - 1)) << (8 - offset - take);
+      position += take; count -= take;
     }
   };
   walkLzssTokens(input, stream, (literal, distance, length) => {
@@ -849,6 +854,10 @@ function costLzEncode(input, seedStream, wide = false) {
     const slot = LZ_LENGTH_SLOT[length];
     return tc.lengths[256 + slot] + LZ_LENGTH_EXTRA[slot];
   });
+  const rangeEnd = new Uint16Array(259);
+  for (let size = 258; size >= 3; size--) {
+    rangeEnd[size] = size < 258 && LZ_LENGTH_SLOT[size] === LZ_LENGTH_SLOT[size + 1] ? rangeEnd[size + 1] : size;
+  }
   for (let at = 0; at < n; at++) {
     const cost = costs[at];
     const literalCost = cost + tc.lengths[input[at]];
@@ -861,7 +870,7 @@ function costLzEncode(input, seedStream, wide = false) {
     const max = Math.min(MAX_MATCH, n - at);
     while (candidate >= 0 && at - candidate <= window && examined++ < 64) {
       let length = 0;
-      if (input[candidate] === input[at] && input[candidate + 1] === input[at + 1] && input[candidate + 2] === input[at + 2]) {
+      if (input[candidate + longest] === input[at + longest] && input[candidate] === input[at] && input[candidate + 1] === input[at + 1] && input[candidate + 2] === input[at + 2]) {
         while (length < max && input[candidate + length] === input[at + length]) length++;
       }
       if (length > longest) {
@@ -870,7 +879,7 @@ function costLzEncode(input, seedStream, wide = false) {
         for (let size = longest + 1; size <= length; size++) {
           // Keep all short lengths and range boundaries, plus the longest
           // match. This bounds parsing work on very repetitive megabyte files.
-          if (size > 48 && size !== length && LZ_LENGTH_SLOT[size] === LZ_LENGTH_SLOT[size + 1]) continue;
+          if (size > 48) size = Math.min(length, rangeEnd[size]);
           const total = matchCost + lengthCost[size];
           if (total < costs[at + size]) {
             costs[at + size] = total; lengths[at + size] = size; distances[at + size] = distance;
@@ -1620,14 +1629,18 @@ function wordDictionaryEncode(input, searchLimit, analysis) {
   return Buffer.concat([...header, data]);
 }
 
-function textTokenEncode(input, blockSize = 128 * 1024, analysis) {
+function textTokenEncode(input, blockSize = 128 * 1024, analysis, budget = Infinity) {
   const matches = analysis?.matches ?? textWordMatches(input);
   const dictionary = analysis?.dictionary ?? wordDictionary(input, matches);
   if (!dictionary?.length) return null;
   const tokenStream = wordTokenStream(input, dictionary, matches);
-  const coded = contextBlocksEncode(tokenStream, blockSize, true);
   const header = [Buffer.from(writeVarUint(dictionary.length))];
   for (const word of dictionary) header.push(Buffer.from(writeVarUint(word.length)), word);
+  const headerSize = header.reduce((total,part)=>total+part.length,0) + writeVarUint(tokenStream.length).length;
+  // At least one byte is needed for the coded-length varint. Use a lower
+  // bound here so no candidate capable of winning is stopped early.
+  const coded = contextBlocksEncode(tokenStream, blockSize, true, budget-headerSize-1);
+  if (!coded) return null;
   header.push(Buffer.from(writeVarUint(tokenStream.length)), Buffer.from(writeVarUint(coded.length)), coded);
   return Buffer.concat(header);
 }
@@ -3147,8 +3160,9 @@ function compressInternal(inputData, allowPdf, allowSegments = true) {
     if (input.length >= 256 * 1024) {
       for (const order of [2, 3]) {
         const predicted = predictPCM16(input, order);
-        const payload = contextBlocksEncode(predicted, 512 * 1024, true);
         const params = Buffer.from([order]);
+        const payload = contextBlocksEncode(predicted, 512 * 1024, true, best.total-encodedSize(18,params,Buffer.alloc(0)));
+        if (!payload) continue;
         const total = encodedSize(18, params, payload);
         if (total < best.total) best = { method: 18, params, payload, total };
       }
@@ -3228,10 +3242,12 @@ function compressInternal(inputData, allowPdf, allowSegments = true) {
     if (encoded) {
       considerHuffman(6, Buffer.concat([Buffer.from([transformId]), huffmanParams(encoded)]), encoded.data);
     }
-    const payload = Buffer.concat([Buffer.from(writeVarUint(stride)), contextBlocksEncode(transformed, 512 * 1024)]);
-    const total = encodedSize(7, Buffer.alloc(0), payload);
-    if (total < best.total) {
-      best = { method: 7, params: Buffer.alloc(0), payload, total };
+    const prefix = Buffer.from(writeVarUint(stride));
+    const coded = contextBlocksEncode(transformed, 512 * 1024, false, best.total-encodedSize(7,Buffer.alloc(0),prefix));
+    if (coded) {
+      const payload = Buffer.concat([prefix,coded]);
+      const total = encodedSize(7, Buffer.alloc(0), payload);
+      if (total < best.total) best = { method: 7, params: Buffer.alloc(0), payload, total };
     }
 
     // A byte transpose groups similar record columns before BWT. The detector
@@ -3247,12 +3263,15 @@ function compressInternal(inputData, allowPdf, allowSegments = true) {
         // Try only 2 block sizes: 24 KiB (balanced) and 40 KiB (high ratio)
         const blockSizes = input.length >= 256 * 1024 ? [40] : [24, 40];
         for (const blockSize of blockSizes) {
-          const payload = Buffer.concat([
+          const prefix = Buffer.concat([
             Buffer.from(writeVarUint(RECORD_TRANSPOSE_MARKER)),
             Buffer.from(writeVarUint(transposeStride)),
-            Buffer.from(writeVarUint(phase)),
-            contextBlocksEncode(transposed, blockSize * 1024, true)
+            Buffer.from(writeVarUint(phase))
           ]);
+          const budget = Math.min(best.total,...transposeCandidates.map(candidate=>candidate.total));
+          const coded = contextBlocksEncode(transposed, blockSize * 1024, true, budget-encodedSize(7,Buffer.alloc(0),prefix));
+          if (!coded) continue;
+          const payload = Buffer.concat([prefix,coded]);
           const total = encodedSize(7, Buffer.alloc(0), payload);
           transposeCandidates.push({ method: 7, params: Buffer.alloc(0), payload, total });
         }
@@ -3291,7 +3310,7 @@ function compressInternal(inputData, allowPdf, allowSegments = true) {
   }
   if (textLike && !structuredText && input.length >= 16 * 1024 && input.length <= 2 * 1024 * 1024) {
     const tokenBlockSize = input.length >= 128 * 1024 && input.length <= 512 * 1024 ? 256 * 1024 : 128 * 1024;
-    const tokenPayload = textTokenEncode(input, tokenBlockSize, analyzeText());
+    const tokenPayload = textTokenEncode(input, tokenBlockSize, analyzeText(), best.total-encodedSize(20,Buffer.alloc(0),Buffer.alloc(0)));
     if (tokenPayload) {
       const total = encodedSize(20, Buffer.alloc(0), tokenPayload);
       if (total < best.total) best = { method: 20, params: Buffer.alloc(0), payload: tokenPayload, total };
@@ -3327,9 +3346,13 @@ function compressInternal(inputData, allowPdf, allowSegments = true) {
   if (wordTransformId) {
     const transformed = numericTransform(input, wordTransformId);
     // Try only 128 KiB for speed
-    const payload = Buffer.concat([Buffer.from([wordTransformId]), contextBlocksEncode(transformed, naturalText ? 512 * 1024 : 128 * 1024)]);
-    const total = encodedSize(15, Buffer.alloc(0), payload);
-    if (total < best.total) best = { method: 15, params: Buffer.alloc(0), payload, total };
+    const prefix = Buffer.from([wordTransformId]);
+    const coded = contextBlocksEncode(transformed, naturalText ? 512 * 1024 : 128 * 1024, false, best.total-encodedSize(15,Buffer.alloc(0),prefix));
+    if (coded) {
+      const payload = Buffer.concat([prefix,coded]);
+      const total = encodedSize(15, Buffer.alloc(0), payload);
+      if (total < best.total) best = { method: 15, params: Buffer.alloc(0), payload, total };
+    }
   }
   if (input.length >= 64 && input.length <= 16 * 1024) {
     for (const order of [2, 3]) {
@@ -3390,13 +3413,18 @@ function compressInternal(inputData, allowPdf, allowSegments = true) {
     }
     if (maxEntropy - minEntropy > 2) {
       const parts = [];
+      let size = encodedSize(31,Buffer.alloc(0),Buffer.alloc(0));
       for (let start = 0; start < input.length; start += 32 * 1024) {
         const chunk = compressInternal(input.subarray(start, Math.min(input.length, start + 32 * 1024)), false, false);
+        size += writeVarUint(chunk.length).length + chunk.length;
+        if (size >= best.total) break;
         parts.push(Buffer.from(writeVarUint(chunk.length)), chunk);
       }
-      const params = Buffer.alloc(0), payload = Buffer.concat(parts);
-      const total = encodedSize(31, params, payload);
-      if (total < best.total) best = { method: 31, params, payload, total };
+      if (size < best.total) {
+        const params = Buffer.alloc(0), payload = Buffer.concat(parts);
+        const total = encodedSize(31, params, payload);
+        if (total < best.total) best = { method: 31, params, payload, total };
+      }
     }
   }
   return createArchive(best.method, input, best.params, best.payload, checksum);

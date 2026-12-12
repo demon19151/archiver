@@ -108,6 +108,9 @@ node scripts/benchmark-speed.js 5ac01ed path/to/file.txt
 
 Результаты расширенной проверки сжатия и скорости: [docs/compression-audit.md](docs/compression-audit.md).
 
+Дополнительное ускорение без изменения размеров на проверенных наборах:
+[docs/speed-followup.md](docs/speed-followup.md).
+
 ```bash
 node scripts/compare-generality.js ce45ca4 --audio
 node scripts/compare-suite.js ce45ca4 --exclude-media TestFile

@@ -270,3 +270,26 @@ test('transformed grouped LZ validates filters, residuals and trailing bytes', (
     assert.throws(()=>decompress(archive(33,input,Buffer.concat([varint(255),coded.params]),coded.payload)),ArchiveError);
   }
 });
+
+test('faster LZ search and range traversal keep historical parses at length boundaries', () => {
+  const input = Buffer.from(Array.from({length:26000},(_,i)=>i%509<258?97:((i*13)>>>3)&255));
+  const hashes = [
+    ['37c864bcba68b92609cffa46c01efc7f6510af63a8d50aab22fa9916fbf14252','642cbf5092bae4e9fc41e5c9c95c4e69fbda055c866825266ad808bef4141ab8'],
+    ['717370946dc256c84a1c24dca5a180c24a68beea9201c691a260ee5fa717fecb','73eeb2f1e0b487c08e1dffa99715c2fcad49da6c9a5e4368a6a17b4a6e7917e5']
+  ];
+  for (const wide of [false,true]) {
+    const lz = codec.lzssEncode(input,32,wide?262144:65536);
+    const parsed = codec.costLzEncode(input,lz,wide);
+    for (const [index,stream] of [lz,parsed].entries()) assert.equal(createHash('sha256').update(stream).digest('hex'),hashes[Number(wide)][index]);
+    const coded = codec.groupedLzEncode(input,parsed,wide);
+    assert.deepEqual(decompress(archive(26,input,coded.params,coded.payload)),input);
+  }
+});
+
+test('text token budget includes the dictionary and keeps winning streams unchanged', () => {
+  const input = generalityFixtures()[0][1];
+  const full = codec.textTokenEncode(input,16384);
+  assert.equal(codec.textTokenEncode(input,16384,undefined,100),null);
+  assert.deepEqual(codec.textTokenEncode(input,16384,undefined,full.length+1),full);
+  assert.deepEqual(decompress(archive(20,input,Buffer.alloc(0),full)),input);
+});
